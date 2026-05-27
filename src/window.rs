@@ -229,6 +229,12 @@ impl Window {
         unsafe { xplm_sys::XPLMTakeKeyboardFocus(self.id) };
     }
     /// Returns whether the window current has keyboard focus.
+    pub fn release_keyboard_focus(&self) {
+        if self.has_keyboard_focus() {
+            unsafe { xplm_sys::XPLMTakeKeyboardFocus(std::ptr::null_mut()) };
+        }
+    }
+    /// Returns whether the window current has keyboard focus.
     pub fn has_keyboard_focus(&self) -> bool {
         unsafe { xplm_sys::XPLMHasKeyboardFocus(self.id) != 0 }
     }
