@@ -114,6 +114,7 @@ pub trait DynamicArrayReadWrite<T: DataType>: DynamicArrayRead<T> {
 /// // to retrieve the value.
 /// let dr = DynamicData::<f64, MyUnixTime>::create("my/unix_time", MyUnixTime {}).unwrap();
 /// ```
+#[derive(Debug)]
 pub struct DynamicData<T: DataType + ?Sized, D, A = ReadOnly> {
     /// The dataref handle
     id: XPLMDataRef,
