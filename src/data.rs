@@ -24,9 +24,11 @@ pub mod typed;
 pub mod validated;
 
 /// Marks a dataref as readable
+#[derive(Debug)]
 pub enum ReadOnly {}
 
 /// Marks a dataref as writeable
+#[derive(Debug)]
 pub enum ReadWrite {}
 
 /// Marker for data access types
