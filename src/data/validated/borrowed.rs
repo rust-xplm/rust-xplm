@@ -165,13 +165,13 @@ impl_validated_dataref!(array f32);
 
 #[cfg(test)]
 mod tests {
-    use super::{DataRef, ValidatedDataRef};
-    use crate::data::validated::{validator, ValidatedDataRead, ValidatedDataReadWrite};
-    use crate::data::{DataReadWrite, ReadWrite};
-
     #[cfg(feature = "number_validation")]
     #[test]
     fn test_validated_dataref() {
+        use super::{DataRef, ValidatedDataRef};
+        use crate::data::validated::{validator, ValidatedDataRead, ValidatedDataReadWrite};
+        use crate::data::{DataReadWrite, ReadWrite};
+
         let _dr_lock = crate::test_stubs::DATAREF_SYS_LOCK.lock();
 
         let mut dr: ValidatedDataRef<i32, validator::Range<0, 5>, ReadWrite> =

@@ -208,13 +208,12 @@ impl_validated_owned_data!(array f32);
 
 #[cfg(test)]
 mod tests {
-    use crate::data::validated::{owned::ValidatedOwnedData, validator};
-    use crate::data::validated::{ValidatedDataRead, ValidatedDataReadWrite};
-    use crate::data::ReadWrite;
-
     #[cfg(feature = "number_validation")]
     #[test]
     fn test_validated_owned_data() {
+        use crate::data::validated::{owned::ValidatedOwnedData, validator};
+        use crate::data::validated::{ValidatedDataRead, ValidatedDataReadWrite};
+        use crate::data::ReadWrite;
         let _dr_lock = crate::test_stubs::DATAREF_SYS_LOCK.lock();
 
         type TestDatarefValidator = validator::Range<1, 5>;
