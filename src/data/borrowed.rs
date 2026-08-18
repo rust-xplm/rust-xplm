@@ -10,7 +10,7 @@ use xplm_sys::*;
 /// T is the data type stored in the dataref.
 ///
 /// A is the access level (`ReadOnly` or `ReadWrite`)
-#[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
+#[derive(Debug, Hash, Eq, PartialEq)]
 pub struct DataRef<T: ?Sized, A = ReadOnly> {
     /// The dataref handle
     id: XPLMDataRef,
@@ -18,6 +18,19 @@ pub struct DataRef<T: ?Sized, A = ReadOnly> {
     type_phantom: PhantomData<T>,
     /// Data access phantom data
     access_phantom: PhantomData<A>,
+}
+
+// Manual implementation of Copy and Clone for DataRefs. This is safe because
+// the underlying dataref registration is independent of us having a reference.
+// We can't rely on an automatic derive, because that introduces a Sized bound
+// to the type T, which we don't actually ever instantiate in the struct itself,
+// so it just ends up preventing Copying or Cloning array datarefs (which is
+// safe to do).
+impl<T, A> Copy for DataRef<T, A> {}
+impl<T, A> Clone for DataRef<T, A> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<T: DataType + ?Sized> DataRef<T, ReadOnly> {

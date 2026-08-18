@@ -42,6 +42,8 @@
 
 use std::marker::PhantomData;
 
+use crate::data::borrowed::DataRef;
+
 use super::{ArrayRead, ArrayReadWrite, ArrayType, DataRead, DataReadWrite};
 
 /// Typed datarefs created by X-Plane or other plugins.
@@ -72,12 +74,28 @@ pub trait OutputUnitConversion<R, X> {
 /// For convenience, it is easiest to use the canned types for either borrowed
 /// ([`borrowed::TypedDataRef`]) or owned ([`owned::TypedOwnedData`]) datarefs.
 /// Please see those types for examples on how to use them.
-#[derive(Copy, Clone, Debug)]
+#[derive(Debug)]
 pub struct TypedData<X: ?Sized, R, Conversion, Dref> {
     dr: Dref,
     data: PhantomData<X>,
     rust_type: PhantomData<R>,
     conv: PhantomData<Conversion>,
+}
+
+// Manual implementation of Copy and Clone for typed non-owned datarefs. We can't copy
+// or clone owned datarefs, since that would entail presumably duplicate registration
+// under the same name, which is not allowed in X-Plane.
+// We can't rely on automatic derives for these traits, because that introduces a trait
+// bound for the Conversion to be Copy+Clone, which is incorrect. We don't ever create
+// an instance of this type, so it's safe to clone (it's only ever kept in a PhantomData).
+impl<X, R, C, A> Copy for TypedData<X, R, C, DataRef<X, A>> where DataRef<X, A>: Copy {}
+impl<X, R, C, A> Clone for TypedData<X, R, C, DataRef<X, A>>
+where
+    DataRef<X, A>: Clone,
+{
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 /// This trait is implemented by typed datarefs to read scalar data and convert it into

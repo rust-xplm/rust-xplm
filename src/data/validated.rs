@@ -42,6 +42,8 @@
 
 use std::marker::PhantomData;
 
+use crate::data::borrowed::DataRef;
+
 use super::{ArrayReadWrite, ArrayType, DataReadWrite, DataType};
 
 /// Datarefs created by X-Plane or other plugins.
@@ -109,7 +111,7 @@ where
 /// NOTE: you can combine multiple validators into logical structures using the
 /// [`crate::data::validated::validator::And`] and [`crate::data::validated::validator::Or`]
 /// meta-validators.
-#[derive(Copy, Clone, Debug)]
+#[derive(Debug)]
 pub struct ValidatedData<T, V, Dref>
 where
     T: DataType + ?Sized,
@@ -118,6 +120,30 @@ where
     dr: Dref,
     data: PhantomData<T>,
     validator: PhantomData<V>,
+}
+
+// Manual implementation of Copy and Clone for typed non-owned datarefs. We can't copy
+// or clone owned datarefs, since that would entail presumably duplicate registration
+// under the same name, which is not allowed in X-Plane.
+// We can't rely on automatic derives for these traits, because that introduces a trait
+// bound for the Conversion to be Copy+Clone, which is incorrect. We don't ever create
+// an instance of this type, so it's safe to clone (it's only ever kept in a PhantomData).
+impl<T, V, A> Copy for ValidatedData<T, V, DataRef<T, A>>
+where
+    T: DataType,
+    V: Validator<T::Validation>,
+    DataRef<T, A>: Copy,
+{
+}
+impl<T, V, A> Clone for ValidatedData<T, V, DataRef<T, A>>
+where
+    T: DataType,
+    V: Validator<T::Validation>,
+    DataRef<T, A>: Clone,
+{
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 macro_rules! impl_validated_data {
