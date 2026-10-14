@@ -77,6 +77,11 @@ impl Command {
         }
         data
     }
+
+    /// Returns the raw underlying command ref from the SDK
+    pub fn id(&self) -> XPLMCommandRef {
+        self.id
+    }
 }
 
 #[derive(Debug)]

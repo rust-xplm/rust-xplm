@@ -514,11 +514,10 @@ impl CommandItem {
     fn add_to_menu(&self, parent_id: xplm_sys::XPLMMenuID, enclosing_item: *const Item) {
         let name_c = CString::new(self.name()).unwrap();
         let index = unsafe {
-            let index = xplm_sys::XPLMAppendMenuItem(
+            let index = xplm_sys::XPLMAppendMenuItemWithCommand(
                 parent_id,
                 name_c.as_ptr(),
-                enclosing_item as *mut _,
-                0,
+                self.command.id(),
             );
             // Ensure item is not checkable
             xplm_sys::XPLMCheckMenuItem(parent_id, index, xplm_sys::xplm_Menu_NoCheck as c_int);
