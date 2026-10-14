@@ -76,6 +76,11 @@ impl From<Rc<ActionItem>> for Item {
         Item::Action(a)
     }
 }
+impl From<Rc<CommandItem>> for Item {
+    fn from(a: Rc<CommandItem>) -> Self {
+        Item::Command(a)
+    }
+}
 impl From<Rc<CheckItem>> for Item {
     fn from(c: Rc<CheckItem>) -> Self {
         Item::Check(c)
@@ -139,7 +144,7 @@ impl Menu {
         Ok(())
     }
     /// Adds a child to this menu
-    /// The child argument may be a Menu, ActionItem, CheckItem, or Separator,
+    /// The child argument may be a Menu, ActionItem, CommandItem, CheckItem, or Separator,
     /// or an Rc containing one of these types.
     pub fn add_child<R, C>(&self, child: R)
     where
