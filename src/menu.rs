@@ -152,7 +152,11 @@ impl Menu {
         Rc<C>: Into<Item>,
     {
         let mut borrow = self.children.borrow_mut();
-        borrow.push(Box::new(child.into().into()));
+        let child = Box::new(child.into().into());
+        if let MenuState::InMenu { id, .. } = self.state.get() {
+            child.add_to_menu(id);
+        }
+        borrow.push(child);
     }
 
     pub fn remove_child(&mut self, index: usize) {
