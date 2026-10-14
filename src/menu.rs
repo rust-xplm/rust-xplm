@@ -6,6 +6,8 @@ use std::ptr;
 use std::rc::Rc;
 use xplm_sys;
 
+use crate::command::Command;
+
 /// Something that can be added to a menu
 #[derive(Debug, Clone)]
 pub enum Item {
@@ -13,6 +15,8 @@ pub enum Item {
     Submenu(Rc<Menu>),
     /// An action item
     Action(Rc<ActionItem>),
+    /// A command item
+    Command(Rc<CommandItem>),
     /// A checkable item
     Check(Rc<CheckItem>),
     /// A separator
@@ -26,6 +30,7 @@ impl Item {
             Item::Submenu(ref menu) => menu.add_to_menu(parent_id),
             // Pass the address of this Item as a reference for the callback
             Item::Action(ref action) => action.add_to_menu(parent_id, self),
+            Self::Command(ref command) => command.add_to_menu(parent_id, self),
             Item::Check(ref check) => check.add_to_menu(parent_id, self),
             Item::Separator => Separator.add_to_menu(parent_id),
         }
@@ -36,6 +41,7 @@ impl Item {
         match *self {
             Item::Submenu(ref menu) => menu.update_index(index_in_parent),
             Item::Action(ref action) => action.update_index(index_in_parent),
+            Self::Command(ref command) => command.update_index(index_in_parent),
             Item::Check(ref check) => check.update_index(index_in_parent),
             Item::Separator => Separator.update_index(index_in_parent),
         }
@@ -45,6 +51,7 @@ impl Item {
         match *self {
             Item::Submenu(ref menu) => menu.remove_from_menu(parent_id, index_in_parent),
             Item::Action(ref action) => action.remove_from_menu(parent_id, index_in_parent),
+            Item::Command(ref command) => command.remove_from_menu(parent_id, index_in_parent),
             Item::Check(ref check) => check.remove_from_menu(parent_id, index_in_parent),
             Item::Separator => Separator.remove_from_menu(parent_id, index_in_parent),
         }
@@ -95,6 +102,7 @@ pub struct Menu {
     /// The items, separators, and submenus in this menu
     ///
     /// Each item is in a Box, to allow callbacks to reference it.
+    #[allow(clippy::vec_box)]
     children: RefCell<Vec<Box<Item>>>,
     /// The status of this menu
     state: Cell<MenuState>,
@@ -390,7 +398,7 @@ impl ActionItem {
 
     fn handle_click(&self) {
         let mut borrow = self.handler.borrow_mut();
-        borrow.item_clicked(&self);
+        borrow.item_clicked(self);
     }
 }
 
@@ -425,6 +433,87 @@ where
 {
     fn item_clicked(&mut self, item: &ActionItem) {
         self(item)
+    }
+}
+
+/// An item that can be clicked on to perform an action
+pub struct CommandItem {
+    /// The text displayed for this item
+    ///
+    /// Invariant: this can be converted into a CString
+    name: RefCell<String>,
+    /// Information about the menu this item is part of
+    in_menu: Cell<Option<InMenu>>,
+    /// The item click handler
+    command: Command,
+}
+
+/// Errors possible when creating a CommandItem
+#[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
+pub enum CommandItemCreateError {
+    /// The passed menu item cannot be represented as a C string.
+    NulError,
+    /// The requested command couldn't be found.
+    CommandFindError,
+}
+
+impl CommandItem {
+    pub fn new<S: Into<String>>(name: S, cmdname: &str) -> Result<Self, CommandItemCreateError> {
+        let name = name.into();
+        check_c_string(&name).map_err(|_| CommandItemCreateError::NulError)?;
+        Ok(CommandItem {
+            name: RefCell::new(name),
+            in_menu: Cell::new(None),
+            command: Command::find(cmdname)
+                .map_err(|_| CommandItemCreateError::CommandFindError)?,
+        })
+    }
+    pub fn name(&self) -> String {
+        let borrow = self.name.borrow();
+        borrow.clone()
+    }
+    fn add_to_menu(&self, parent_id: xplm_sys::XPLMMenuID, enclosing_item: *const Item) {
+        let name_c = CString::new(self.name()).unwrap();
+        let index = unsafe {
+            let index = xplm_sys::XPLMAppendMenuItem(
+                parent_id,
+                name_c.as_ptr(),
+                enclosing_item as *mut _,
+                0,
+            );
+            // Ensure item is not checkable
+            xplm_sys::XPLMCheckMenuItem(parent_id, index, xplm_sys::xplm_Menu_NoCheck as c_int);
+            index
+        };
+        self.in_menu.set(Some(InMenu::new(parent_id, index)));
+    }
+    fn update_index(&self, index_in_parent: c_int) {
+        let mut in_menu = self.in_menu.get();
+        if let Some(ref mut in_menu) = in_menu {
+            in_menu.index = index_in_parent;
+        }
+        self.in_menu.set(in_menu);
+    }
+    fn remove_from_menu(&self, parent_id: xplm_sys::XPLMMenuID, index_in_parent: c_int) {
+        unsafe { xplm_sys::XPLMRemoveMenuItem(parent_id, index_in_parent as c_int) }
+    }
+}
+
+impl Drop for CommandItem {
+    fn drop(&mut self) {
+        if let Some(in_menu) = self.in_menu.get() {
+            self.remove_from_menu(in_menu.parent, in_menu.index);
+        }
+    }
+}
+
+impl fmt::Debug for CommandItem {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("CommandItem")
+            .field("name", &self.name)
+            .field("in_menu", &self.in_menu)
+            .field("command", &self.command)
+            .finish()
     }
 }
 
@@ -633,6 +722,7 @@ fn check_c_string(text: &str) -> Result<(), NulError> {
 ///
 /// item_ref is a pointer to the relevant Item, allocated in an Rc
 unsafe extern "C" fn menu_handler(_menu_ref: *mut c_void, item_ref: *mut c_void) {
+    assert!(!item_ref.is_null());
     let item = item_ref as *const Item;
     (*item).handle_click();
 }
