@@ -163,6 +163,10 @@ impl Menu {
         let mut borrow = self.children.borrow_mut();
         assert!(index < borrow.len());
         borrow.remove(index);
+        let n = borrow.len();
+        for i in index..n {
+            borrow[i].update_index(i as _);
+        }
     }
 
     pub fn children(&self) -> Ref<'_, Vec<Box<Item>>> {
