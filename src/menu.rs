@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::ffi::{CString, NulError};
 use std::fmt;
 use std::os::raw::*;
@@ -148,6 +148,16 @@ impl Menu {
     {
         let mut borrow = self.children.borrow_mut();
         borrow.push(Box::new(child.into().into()));
+    }
+
+    pub fn remove_child(&mut self, index: usize) {
+        let mut borrow = self.children.borrow_mut();
+        assert!(index < borrow.len());
+        borrow.remove(index);
+    }
+
+    pub fn children(&self) -> Ref<'_, Vec<Box<Item>>> {
+        self.children.borrow()
     }
 
     /// Adds this menu as a child of the plugins menu
@@ -471,6 +481,26 @@ impl CommandItem {
     pub fn name(&self) -> String {
         let borrow = self.name.borrow();
         borrow.clone()
+    }
+    /// Sets the name of this item
+    ///
+    /// Returns an error if the name contains a null byte
+    pub fn set_name(&self, name: &str) -> Result<(), NulError> {
+        let name_c = CString::new(name)?;
+        let mut borrow = self.name.borrow_mut();
+        borrow.clear();
+        borrow.push_str(name);
+        if let Some(in_menu) = self.in_menu.get() {
+            unsafe {
+                xplm_sys::XPLMSetMenuItemName(
+                    in_menu.parent,
+                    in_menu.index as c_int,
+                    name_c.as_ptr(),
+                    0,
+                );
+            }
+        }
+        Ok(())
     }
     fn add_to_menu(&self, parent_id: xplm_sys::XPLMMenuID, enclosing_item: *const Item) {
         let name_c = CString::new(self.name()).unwrap();
