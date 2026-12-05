@@ -10,7 +10,7 @@ readme = "README.md"
 edition = "2021"
 
 [dependencies]
-xplm-sys = "0.5.0"
+xplm-sys = { git = "https://git.hotstart.net/hotstart-public/xplm-sys.git", branch = "master", default-features = false }
 thiserror = "1.0.*"
 num = { version = "0.4.*", optional = true }
 uom = { version = "0.37.*", optional = true }
@@ -19,6 +19,13 @@ uom = { version = "0.37.*", optional = true }
 derive_more = { version = "2.1.0", features = ["try_from"] }
 
 [features]
+# X-Plane SDK version features. Cumulative, mirroring the xplm-sys crate:
+# xplm440 implies xplm430 implies xplm420. Everything up to SDK 4.1.x is
+# always available and needs no feature.
+default = ["xplm440"]
+xplm420 = ["xplm-sys/xplm420"]
+xplm430 = ["xplm420", "xplm-sys/xplm430"]
+xplm440 = ["xplm430", "xplm-sys/xplm440"]
 uom_conv = ["uom", "num"]
 number_validation = ["num"]
 

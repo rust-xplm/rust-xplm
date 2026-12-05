@@ -3,6 +3,12 @@
 //! Bindings to the X-Plane plugin SDK
 //!
 //! ## Feature Flags
+//! - `xplm420` -- Enables wrappers for APIs introduced in X-Plane SDK 4.2.0.
+//! - `xplm430` -- Enables wrappers for APIs introduced in X-Plane SDK 4.3.0.
+//!   Implies `xplm420`.
+//! - `xplm440` -- Enables wrappers for APIs introduced in X-Plane SDK 4.4.0.
+//!   Implies `xplm430`. Enabled by default. APIs up to SDK 4.1.x are always
+//!   available and require no feature.
 //! - `uom_conv` -- Enables the [`crate::uom_typed_dataref!`] dataref. This adds
 //!   a dependency on the [`uom`] crate.
 //! - `number_validation` -- Enables the `NormalFloat` and `Range*` validators in

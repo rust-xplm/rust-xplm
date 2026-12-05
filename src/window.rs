@@ -171,6 +171,14 @@ impl Window {
             decorateAsFloatingWindow: decorations as _,
             layer: layer as _,
             handleRightClickFunc: Some(window_right_mouse),
+            // Fields added to XPLMCreateWindow_t in SDK 4.4.0. Plain OpenGL
+            // content; the browser (CEF) callbacks are unused for now.
+            #[cfg(feature = "xplm440")]
+            contentType: xplm_sys::xplm_WindowContentTypeOpenGL as _,
+            #[cfg(feature = "xplm440")]
+            browserLoadFinishedFunc: None,
+            #[cfg(feature = "xplm440")]
+            browserLoadErrorFunc: None,
         };
 
         let window_id = unsafe { xplm_sys::XPLMCreateWindowEx(&mut window_info) };

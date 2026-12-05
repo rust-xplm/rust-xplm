@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+* Switched the xplm-sys dependency to version 0.6.0, now sourced from
+  `https://git.hotstart.net/hotstart-public/xplm-sys.git` (master branch)
+* Added cumulative X-Plane SDK version features `xplm420`, `xplm430` and
+  `xplm440` (each implies the older ones), forwarding to the matching xplm-sys
+  features. `xplm440` is enabled by default; APIs up to SDK 4.1.x remain always
+  available
+* `window`: initialize the fields added to `XPLMCreateWindow_t` in SDK 4.4.0
+  (`contentType`, `browserLoadFinishedFunc`, `browserLoadErrorFunc`) when the
+  `xplm440` feature is enabled
+
 ## 0.4.2 - 2024-11-18
 
 * Added `Plugin::receive_message` function, to get messages from X-Plane or other plugins [#22](https://github.com/samcrow/rust-xplm/pull/22)
