@@ -54,6 +54,8 @@ use super::{ValidatedArrayRead, ValidatedData, ValidatedDataRead};
 ///
 /// # Example
 /// ```no_run
+/// # #[cfg(feature = "number_validation")]
+/// # fn main() {
 /// use xplm::data::ReadWrite;
 /// use xplm::data::validated::{validator, ValidatedDataRead, ValidatedDataReadWrite};
 /// use xplm::data::validated::borrowed::ValidatedDataRef;
@@ -83,6 +85,9 @@ use super::{ValidatedArrayRead, ValidatedData, ValidatedDataRead};
 /// assert!(dr.set(7).is_ok());
 /// // If we try to put something invalid into the dataref, we'll get an error.
 /// assert!(dr.set(1000).is_err());
+/// # }
+/// # #[cfg(not(feature = "number_validation"))]
+/// # fn main() {}
 /// ```
 pub type ValidatedDataRef<T, V, A = ReadOnly> = ValidatedData<T, V, DataRef<T, A>>;
 

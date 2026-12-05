@@ -276,6 +276,8 @@ pub mod validator {
     /// validator returns success if both subvalidations succeed. For example
     /// to validate a dataref fits within the overlap of two numerical ranges:
     /// ```no_run
+    /// # #[cfg(feature = "number_validation")]
+    /// # fn main() {
     /// use xplm::data::validated::{validator, Validator};
     /// use xplm::data::validated::borrowed::ValidatedDataRef;
     ///
@@ -298,6 +300,9 @@ pub mod validator {
     /// assert!(CombinedCheckF32::validate(&5.0).is_ok());     // Just within both ranges
     /// assert!(CombinedCheckF32::validate(&10.0).is_ok());    // Just within both ranges
     /// assert!(CombinedCheckF32::validate(&10.0001).is_err());// Just outside of 0..=10
+    /// # }
+    /// # #[cfg(not(feature = "number_validation"))]
+    /// # fn main() {}
     /// ```
     #[derive(Copy, Clone, Debug)]
     pub struct And<T, A: Validator<T>, B: Validator<T>> {
@@ -320,6 +325,8 @@ pub mod validator {
     /// validator returns success if either subvalidation succeeds. For example
     /// to validate a dataref fits within one of two separate ranges:
     /// ```no_run
+    /// # #[cfg(feature = "number_validation")]
+    /// # fn main() {
     /// use xplm::data::validated::{validator, Validator};
     /// use xplm::data::validated::borrowed::ValidatedDataRef;
     ///
@@ -334,6 +341,9 @@ pub mod validator {
     /// assert!(CombinedCheck::validate(&10).is_ok());  // Within second range (10..)
     /// assert!(CombinedCheck::validate(&-1).is_err()); // Within neither range
     /// assert!(CombinedCheck::validate(&7).is_err());  // Within neither range
+    /// # }
+    /// # #[cfg(not(feature = "number_validation"))]
+    /// # fn main() {}
     /// ```
     #[derive(Copy, Clone, Debug)]
     pub struct Or<T, A: Validator<T>, B: Validator<T>> {
