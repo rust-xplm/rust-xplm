@@ -3,6 +3,47 @@ on:
   push:
 
 jobs:
+  feature_matrix:
+    name: Feature matrix (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every rung of the cumulative xplm420 -> xplm430 -> xplm440 feature
+        # ladder, plus the pre-existing optional features via --all-features.
+        include:
+          - label: base
+            feature_args: "--no-default-features"
+          - label: xplm420
+            feature_args: "--no-default-features --features xplm420"
+          - label: xplm430
+            feature_args: "--no-default-features --features xplm430"
+          - label: xplm440-default
+            feature_args: ""
+          - label: all-features
+            feature_args: "--all-features"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install C build tools
+        run: |
+          apt update
+          apt install -y libclang-dev
+      - name: Install rustup
+        run: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh /dev/stdin -y
+      - name: Build all targets (lib, tests, examples)
+        run: |
+          source "$HOME/.cargo/env"
+          cargo build --verbose --all-targets ${{ matrix.feature_args }}
+      - name: Run unit tests
+        run: |
+          source "$HOME/.cargo/env"
+          cargo test --verbose --lib --bins --tests ${{ matrix.feature_args }}
+      - name: Run doc tests
+        run: |
+          source "$HOME/.cargo/env"
+          cargo test --verbose --doc ${{ matrix.feature_args }}
+
   build_and_test:
     name: Rust project - latest
     runs-on: ubuntu-latest
@@ -36,4 +77,4 @@ jobs:
       - name: Run tests using rust-beta
         run: |
           source "$HOME/.cargo/env"
-          cargo test --verbose --all-features          
+          cargo test --verbose --all-features

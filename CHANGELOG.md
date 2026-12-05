@@ -11,10 +11,14 @@
 * `window`: initialize the fields added to `XPLMCreateWindow_t` in SDK 4.4.0
   (`contentType`, `browserLoadFinishedFunc`, `browserLoadErrorFunc`) when the
   `xplm440` feature is enabled
+* CI: added a feature-matrix job to `.forgejo/workflows/ci.yml` that builds
+  all targets and runs unit and doc tests on every rung of the SDK feature
+  ladder (`--no-default-features`, `xplm420`, `xplm430`, default `xplm440`,
+  `--all-features`)
 * Fixed the doc examples for `validator::And`, `validator::Or` and the
   `validated::borrowed::ValidatedDataRef` type alias, which use validators from
-  the `number_validation` feature, to compile only when that feature is active,
-  so that `cargo test --doc` passes regardless of which features are enabled
+  the `number_validation` feature, to compile only when that feature is active.
+  Doc tests now pass on every CI feature rung
 
 ## 0.4.2 - 2024-11-18
 
