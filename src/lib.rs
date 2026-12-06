@@ -53,6 +53,8 @@ pub mod graphics;
 pub mod menu;
 /// Plugin creation and management
 pub mod plugin;
+/// In-memory PCM sound playback
+pub mod sound;
 /// X-Plane and XPLM version info
 pub mod versions;
 /// Relatively low-level windows

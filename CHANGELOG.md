@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+* Added the `sound` module wrapping `XPLMSound.h`: `SoundChannel::play` starts
+  in-memory PCM16 playback on an `AudioBus` with shared, zero-copy
+  `Rc<Vec<u8>>` buffers, an RAII channel handle with liveness tracking
+  (finished/stopped channels refuse operations with `SoundError::Closed`),
+  3-D position/fade/volume/pitch/cone controls, and an exactly-once
+  completion callback that remains valid even when delivered after the handle
+  is dropped
+* Added the `sound` example plugin (orbiting 3-D beep)
+
 * Switched the xplm-sys dependency to version 0.6.0, now sourced from
   `https://git.hotstart.net/hotstart-public/xplm-sys.git` (master branch)
 * Added cumulative X-Plane SDK version features `xplm420`, `xplm430` and
