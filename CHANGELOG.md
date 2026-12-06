@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+* Added the `flight` module wrapping `XPLMPlanes.h` flight initialization:
+  `init_flight`/`update_flight` (SDK 4.3.0, `xplm430`) take the
+  flight-initialization JSON and map results to a typed `InitError`; both are
+  `unsafe` because the SDK's call-site restrictions (command/menu/UI handlers
+  or the pre-flightmodel callback only) cannot be checked and violations are
+  undefined behavior. The legacy conveniences `set_users_aircraft`,
+  `place_user_at_airport` and `place_user_at_location` are also wrapped, all
+  three `unsafe` under the same contract (they likewise initialize a flight). A
+  new optional `flight_config` feature adds a full typed `serde` builder
+  (`flight::config::FlightConfig`) for the JSON configuration, serializing to
+  the exact format from the X-Plane Flight Initialization API specification
+* Added the `flight_init` example plugin (requires `xplm430`)
+
 * Added the `sound` module wrapping `XPLMSound.h`: `SoundChannel::play` starts
   in-memory PCM16 playback on an `AudioBus` with shared, zero-copy
   `Rc<Vec<u8>>` buffers, an RAII channel handle with liveness tracking

@@ -132,6 +132,14 @@ fn create_test_drs() -> HashMap<CString, Pin<Box<TestData>>> {
     map
 }
 
+/// Stub for `XPLMDebugString`: forwards plugin log output (e.g. from the
+/// `debugln!` macro) to stderr so it is visible with `cargo test -- --nocapture`.
+#[unsafe(no_mangle)]
+pub extern "C" fn XPLMDebugString(message: *const c_char) {
+    let message = unsafe { CStr::from_ptr(message) };
+    eprintln!("[XPLMDebugString] {}", message.to_string_lossy());
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn XPLMGetDataRefTypes(dr: XPLMDataRef) -> XPLMDataTypeID {
     let dr = dr as *const TestData;

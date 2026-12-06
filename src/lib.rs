@@ -9,6 +9,10 @@
 //! - `xplm440` -- Enables wrappers for APIs introduced in X-Plane SDK 4.4.0.
 //!   Implies `xplm430`. Enabled by default. APIs up to SDK 4.1.x are always
 //!   available and require no feature.
+//! - `flight_config` -- Enables the typed `flight::config` builders for the
+//!   flight-initialization JSON format. Requires `xplm430`; adds dependencies
+//!   on the [`serde`](https://crates.io/crates/serde) and
+//!   [`serde_json`](https://crates.io/crates/serde_json) crates.
 //! - `uom_conv` -- Enables the [`crate::uom_typed_dataref!`] dataref. This adds
 //!   a dependency on the [`uom`] crate.
 //! - `number_validation` -- Enables the `NormalFloat` and `Range*` validators in
@@ -42,6 +46,8 @@ pub mod draw;
 pub mod error;
 /// SDK feature management
 pub mod feature;
+/// Flight initialization and user-aircraft placement
+pub mod flight;
 /// Flight loop callbacks
 // TODO: Flight loop implementation that supports SDK 1.0
 pub mod flight_loop;
