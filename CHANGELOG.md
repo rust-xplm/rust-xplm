@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+* Added the `scenery` module wrapping `XPLMScenery.h` object loading: `Object`
+  is an RAII handle over X-Plane's reference-counted `.obj` files, so the
+  `XPLMLoadObject`/`XPLMUnloadObject` pairing the SDK demands is automatic.
+  Loads are synchronous (`Object::load`, blocking) or in the background
+  (`Object::load_async`, whose callback the crate holds until delivery because
+  a load cannot be cancelled). `Object` is deliberately not `Clone` - a second
+  reference needs a fallible SDK call - so it is shared with `Rc` or duplicated
+  with `try_clone`. `lookup_objects` expands a scenery-library virtual path into
+  the `Vec<String>` of paths the library offers at a position, ready to hand to
+  `Object::load`. `DrawInfo` and `DrawInfoDouble` (`xplm420`) are the shared
+  position/orientation carriers for object placement
+* Added the `scenery` example plugin, which looks up a library object and loads
+  it asynchronously
+
 * Added the `flight` module wrapping `XPLMPlanes.h` flight initialization:
   `init_flight`/`update_flight` (SDK 4.3.0, `xplm430`) take the
   flight-initialization JSON and map results to a typed `InitError`; both are

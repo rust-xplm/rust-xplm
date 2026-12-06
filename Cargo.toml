@@ -61,3 +61,7 @@ crate-type = ["cdylib"]
 name = "flight_init"
 crate-type = ["cdylib"]
 required-features = ["xplm430"]
+
+[[example]]
+name = "scenery"
+crate-type = ["cdylib"]

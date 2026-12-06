@@ -59,6 +59,8 @@ pub mod graphics;
 pub mod menu;
 /// Plugin creation and management
 pub mod plugin;
+/// Scenery object loading and library access
+pub mod scenery;
 /// In-memory PCM sound playback
 pub mod sound;
 /// X-Plane and XPLM version info
