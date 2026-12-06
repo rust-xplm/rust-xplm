@@ -139,22 +139,20 @@ impl AudioFormat {
     }
 }
 
-/// A 3-D vector used for sound position, velocity and orientation, in local
+/// A 3-D vector, used for sound position, velocity and orientation in local
 /// (OpenGL-style) coordinates.
-#[derive(Debug, Copy, Clone, Default, PartialEq)]
-pub struct Vector3 {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-}
+///
+/// This is [`crate::geometry::Vector3`] re-exported for convenience, so
+/// `xplm::sound::Vector3` and `xplm::geometry::Vector3` name the same type.
+pub use crate::geometry::Vector3;
 
-impl Vector3 {
-    fn as_xplm(self) -> xplm_sys::FMOD_VECTOR {
-        xplm_sys::FMOD_VECTOR {
-            x: self.x,
-            y: self.y,
-            z: self.z,
-        }
+/// Marshals a [`Vector3`] into FMOD's representation. X-Plane reads the result
+/// by pointer, so callers keep it in a mutable local.
+fn fmod_vector(value: Vector3<f32>) -> xplm_sys::FMOD_VECTOR {
+    xplm_sys::FMOD_VECTOR {
+        x: value.x,
+        y: value.y,
+        z: value.z,
     }
 }
 
@@ -336,10 +334,14 @@ impl SoundChannel {
 
     /// Move the sound to a specific location in local coordinates, with a
     /// velocity. This will set the sound to 3-D if it is not already.
-    pub fn set_position(&self, position: Vector3, velocity: Vector3) -> Result<(), SoundError> {
+    pub fn set_position(
+        &self,
+        position: Vector3<f32>,
+        velocity: Vector3<f32>,
+    ) -> Result<(), SoundError> {
         self.check_alive()?;
-        let mut position = position.as_xplm();
-        let mut velocity = velocity.as_xplm();
+        let mut position = fmod_vector(position);
+        let mut velocity = fmod_vector(velocity);
         map_fmod(unsafe { xplm_sys::XPLMSetAudioPosition(self.ptr, &mut position, &mut velocity) })
     }
 
@@ -371,10 +373,10 @@ impl SoundChannel {
         inside_angle_deg: f32,
         outside_angle_deg: f32,
         outside_volume: f32,
-        orientation: Vector3,
+        orientation: Vector3<f32>,
     ) -> Result<(), SoundError> {
         self.check_alive()?;
-        let mut orientation = orientation.as_xplm();
+        let mut orientation = fmod_vector(orientation);
         map_fmod(unsafe {
             xplm_sys::XPLMSetAudioCone(
                 self.ptr,

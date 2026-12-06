@@ -40,12 +40,38 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+//! Simple drawing routines and X-Plane coordinate conversion (wraps
+//! `XPLMGraphics.h`).
+//!
+//! The header has two halves, and they do not share a call-site rule, so which
+//! half a function comes from decides where it may be called:
+//!
+//! * **X-Plane coordinates** -
+//!   [`local_to_world`](crate::graphics::local_to_world) and
+//!   [`world_to_local`](crate::graphics::world_to_local) convert between the
+//!   local scene coordinate system and latitude/longitude/elevation. They are
+//!   pure math: they need no OpenGL context, so any simulator callback (a
+//!   flight loop, a command handler) is a valid call site.
+//! * **Drawing** - [`draw_string`](crate::graphics::draw_string),
+//!   [`draw_translucent_dark_box`](crate::graphics::draw_translucent_dark_box)
+//!   and the [`FontID`](crate::graphics::FontID) helpers. The SDK restricts
+//!   every routine in this half that draws or sets drawing state to an OpenGL
+//!   drawing callback, for example a window whose content type is
+//!   `xplm_WindowContentTypeOpenGL`; they do not work from a panel-graphics
+//!   callback.
+//!
+//! Positions travel as [`Vector3`](crate::geometry::Vector3) (local, meters) and
+//! [`GeoPos3`](crate::geometry::GeoPos3) (geographic, degrees and meters MSL),
+//! which document their own units as well.
+
 use std::ffi::{CString, NulError};
 
 use xplm_sys::{
     xplmFont_Basic, xplmFont_Proportional, XPLMDrawString, XPLMDrawTranslucentDarkBox,
     XPLMGetFontDimensions, XPLMMeasureString,
 };
+
+use crate::geometry::{GeoPos3, Vector3};
 
 pub fn draw_translucent_dark_box(left: i32, top: i32, right: i32, bottom: i32) {
     unsafe { XPLMDrawTranslucentDarkBox(left, top, right, bottom) };
@@ -108,4 +134,84 @@ pub fn draw_string<S: AsRef<str>>(
         );
     }
     Ok(())
+}
+
+/// Converts a position in X-Plane's local scene coordinates into a geographic
+/// world position (wraps the SDK's `XPLMLocalToWorld`).
+///
+/// # Units
+///
+/// `local` is meters in X-Plane's local OpenGL coordinate system (+Y up, origin
+/// moving with the user's aircraft) - the same frame a
+/// [`crate::scenery::ProbeHit`] reports in. The result is X-Plane's geographic
+/// convention: latitude and longitude in **decimal degrees**, elevation in
+/// **meters MSL** (mean sea level).
+///
+/// # Call site
+///
+/// The SDK marks both conversions "not thread-safe: use only from the main
+/// thread, in callbacks", so call them the way the rest of this module is
+/// called. They need no OpenGL context, unlike the drawing half of this header:
+/// a flight-loop or command callback is fine.
+///
+/// # Precision
+///
+/// The SDK's own warning is worth repeating: world coordinates are *less
+/// precise* than local ones, so avoid round-tripping local → world → local. If
+/// a position is merely being carried around, keep the local `Vector3<f64>` and
+/// convert only where lat/lon is really needed. Narrowing the result to
+/// [`GeoPos3`] at `f32` precision costs more again, and is fallible - as is
+/// narrowing the local [`Vector3`] back to `f32`.
+pub fn local_to_world(local: Vector3<f64>) -> GeoPos3<f64, f64> {
+    let mut world = GeoPos3::default();
+    unsafe {
+        xplm_sys::XPLMLocalToWorld(
+            local.x,
+            local.y,
+            local.z,
+            &mut world.latitude,
+            &mut world.longitude,
+            &mut world.elevation,
+        );
+    }
+    world
+}
+
+/// Converts a geographic world position into X-Plane's local scene coordinates
+/// (wraps the SDK's `XPLMWorldToLocal`).
+///
+/// # Units
+///
+/// `world` is latitude and longitude in **decimal degrees** and elevation in
+/// **meters MSL** (mean sea level) - what
+/// [`crate::scenery::magnetic_variation`] takes, and what
+/// [`local_to_world`] returns. The result is meters in X-Plane's local OpenGL
+/// coordinate system (+Y up, origin moving with the user's aircraft), the frame
+/// [`crate::scenery::Probe::probe`] and object placement work in.
+///
+/// # Call site
+///
+/// The SDK marks both conversions "not thread-safe: use only from the main
+/// thread, in callbacks". No OpenGL context is needed, unlike the drawing half
+/// of this header.
+///
+/// # Precision
+///
+/// Everything is `f64` here, as the SDK declares it; note the SDK's warning
+/// that the *world* half of the pair is the less precise one, so a
+/// world → local → world round trip is not exact either. See
+/// [`local_to_world`] for what the local-to-world direction costs.
+pub fn world_to_local(world: GeoPos3<f64, f64>) -> Vector3<f64> {
+    let mut local = Vector3::default();
+    unsafe {
+        xplm_sys::XPLMWorldToLocal(
+            world.latitude,
+            world.longitude,
+            world.elevation,
+            &mut local.x,
+            &mut local.y,
+            &mut local.z,
+        );
+    }
+    local
 }

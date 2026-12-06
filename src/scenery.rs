@@ -40,22 +40,45 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 
-//! Scenery object loading and library access (wraps `XPLMScenery.h`).
+//! Scenery object loading, terrain probing and magnetic variation (wraps
+//! `XPLMScenery.h`).
+//!
+//! # Objects
 //!
 //! X-Plane reference-counts `.obj` files: every successful load must be
 //! balanced by a release, and any number of plugins and scenery packages can
-//! share one object. [`Object`] makes that pairing automatic - it owns exactly
-//! one reference and releases it on drop - so a plugin cannot leak an art asset
-//! for the rest of the session or release one that something else is still
-//! using.
+//! share one object. [`Object`](crate::scenery::Object) makes that pairing
+//! automatic - it owns exactly one reference and releases it on drop - so a
+//! plugin cannot leak an art asset for the rest of the session or release one
+//! that something else is still using.
 //!
-//! * [`Object::load`] loads synchronously (blocking the calling thread);
-//!   [`Object::load_async`] loads in the background and delivers the result to
-//!   a callback when the simulator is done.
-//! * [`lookup_objects`] expands a scenery-library virtual path into the list of
-//!   loadable paths the simulator's library offers at a position.
-//! * [`DrawInfo`] (and [`DrawInfoDouble`] with `xplm420`) is the shared
-//!   position/orientation carrier for anything that places an object.
+//! * [`Object::load`](crate::scenery::Object::load) loads synchronously
+//!   (blocking the calling thread);
+//!   [`Object::load_async`](crate::scenery::Object::load_async) loads in the
+//!   background and delivers the result to a callback when the simulator is
+//!   done.
+//! * [`lookup_objects`](crate::scenery::lookup_objects) expands a
+//!   scenery-library virtual path into the list of loadable paths that the
+//!   simulator's library offers at a position.
+//! * [`DrawInfo`](crate::scenery::DrawInfo) (and
+//!   [`DrawInfoDouble`](crate::scenery::DrawInfoDouble) with `xplm420`) is the
+//!   shared position/orientation carrier for anything that places an object.
+//!
+//! # Terrain probing
+//!
+//! [`Probe`](crate::scenery::Probe) finds the physical scenery mesh under a
+//! point: the terrain height, the surface slope, and how fast that ground is
+//! moving (a probe on a carrier deck reports the deck's velocity). A hit is
+//! reported as a [`ProbeHit`](crate::scenery::ProbeHit).
+//!
+//! # Magnetic variation
+//!
+//! [`magnetic_variation`](crate::scenery::magnetic_variation) gives the
+//! declination at an arbitrary position;
+//! [`deg_true_to_magnetic`](crate::scenery::deg_true_to_magnetic) and
+//! [`deg_magnetic_to_true`](crate::scenery::deg_magnetic_to_true)
+//! convert headings at the user's current position, so they match the
+//! simulator's own instruments.
 //!
 //! Note that loading an object does not draw it: instanced drawing lives in the
 //! `instance` module (not yet implemented), and the SDK's deprecated
@@ -65,18 +88,19 @@
 //!
 //! Object paths are **relative to the X-Plane (X-System) root folder**, not
 //! absolute filesystem paths (unlike [`crate::flight::set_users_aircraft`]).
-//! Use forward slashes: [`crate::paths::path_init`] enables
-//! `XPLM_USE_NATIVE_PATHS` during `XPluginStart` for every plugin built with
-//! [`crate::xplane_plugin`], which makes Unix-style separators correct on
-//! Windows as well.
+//! Use forward slashes: the crate enables `XPLM_USE_NATIVE_PATHS` during
+//! `XPluginStart` for every plugin built with [`crate::xplane_plugin`], which
+//! makes Unix-style separators correct on Windows as well.
 //!
 //! # Threading and call site
 //!
 //! Every call in this module is main-thread only and must be made from a
-//! simulator callback, as the SDK requires. [`Object`] is not `Send` or `Sync`
-//! (it stores a raw SDK handle), so an object cannot be moved to another thread
-//! by accident. The `Vec<String>` that [`lookup_objects`] returns is plain data
-//! and may be stored freely.
+//! simulator callback, as the SDK requires.
+//! [`Object`](crate::scenery::Object) and [`Probe`](crate::scenery::Probe) are
+//! not `Send` or `Sync` (they store raw SDK handles), so neither can be moved
+//! to another thread by accident. The `Vec<String>` that
+//! [`lookup_objects`](crate::scenery::lookup_objects) returns is plain data and
+//! may be stored freely.
 //!
 //! Objects that animate from custom datarefs require those datarefs to be
 //! registered *before* the object is loaded, so such loads may need to be
@@ -85,6 +109,12 @@
 use std::ffi::{CStr, CString};
 use std::mem;
 use std::os::raw::{c_char, c_int, c_void};
+
+mod magnetic;
+mod terrain;
+
+pub use magnetic::{deg_magnetic_to_true, deg_true_to_magnetic, magnetic_variation};
+pub use terrain::{Probe, ProbeError, ProbeHit, ProbeType};
 
 /// Errors returned by the object-loading and library-lookup operations in this
 /// module.

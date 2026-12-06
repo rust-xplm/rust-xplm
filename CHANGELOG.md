@@ -13,8 +13,33 @@
   the `Vec<String>` of paths the library offers at a position, ready to hand to
   `Object::load`. `DrawInfo` and `DrawInfoDouble` (`xplm420`) are the shared
   position/orientation carriers for object placement
-* Added the `scenery` example plugin, which looks up a library object and loads
-  it asynchronously
+* Extended the `scenery` module with the rest of `XPLMScenery.h`: `Probe`
+  reports the physical scenery mesh under a point - terrain height, surface
+  normal, terrain velocity and water vs land - as a typed `ProbeHit` or
+  `ProbeError`, and `magnetic_variation` plus `deg_true_to_magnetic` /
+  `deg_magnetic_to_true` expose X-Plane's magnetic declination
+* Added `geometry::Vector3<T>`, the shared 3-D vector used by terrain probing,
+  and `geometry::GeoPos3<L, E>`, the latitude/longitude/elevation triple. Both
+  are generic over their component type - `Vector3` over a single type, `GeoPos3`
+  over the lat/lon type and the elevation type separately - so a single-precision
+  API (`Vector3<f32>`) and a double-precision one (`Vector3<f64>`) share one
+  type, and both convert to and from tuples. Both widen `f32` to `f64` losslessly
+  via `From` and narrow back with `TryFrom`, refusing components that `f32`
+  cannot represent (`Vector3PrecisionError`, `GeoPos3PrecisionError`) instead of
+  turning them into an infinity. `sound::Vector3` is now a re-export of
+  `geometry::Vector3`, so `xplm::sound::Vector3` keeps working while the crate
+  has a single vector type
+* Added `graphics::local_to_world` and `graphics::world_to_local`, wrapping the
+  SDK's `XPLMLocalToWorld`/`XPLMWorldToLocal`: X-Plane local OpenGL meters
+  (`Vector3<f64>`) to latitude/longitude in decimal degrees and elevation in
+  meters MSL (`GeoPos3<f64, f64>`). With the `uom_conv` feature, `GeoPos3` also
+  converts to and from `uom`-typed components
+  (`GeoPos3<Angle<SI<f64>, f64>, Length<SI<f64>, f64>>`)
+* Added the `scenery` example plugin, which looks up a library object, loads it
+  asynchronously, and probes the terrain around it
+* Added the `coordinates` example plugin, which tracks the moving local origin in
+  geographic coordinates and shows the local/world round trip, the fallible `f32`
+  narrowing and its precision limits
 
 * Added the `flight` module wrapping `XPLMPlanes.h` flight initialization:
   `init_flight`/`update_flight` (SDK 4.3.0, `xplm430`) take the

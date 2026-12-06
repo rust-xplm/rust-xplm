@@ -51,9 +51,9 @@ pub mod flight;
 /// Flight loop callbacks
 // TODO: Flight loop implementation that supports SDK 1.0
 pub mod flight_loop;
-/// 2D user interface geometry
+/// 2D user interface geometry, 3-D vectors and geographic positions
 pub mod geometry;
-/// Simple drawing routines from XPLMGraphics.h
+/// Simple drawing routines and coordinate conversion from XPLMGraphics.h
 pub mod graphics;
 /// User interface menus
 pub mod menu;

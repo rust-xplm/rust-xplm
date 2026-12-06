@@ -4,20 +4,30 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use xplm::flight_loop::{FlightLoop, FlightLoopCallback, LoopState};
+use xplm::geometry::Vector3;
 use xplm::plugin::{Plugin, PluginInfo};
-use xplm::scenery::{self, DrawInfo, Object, ObjectError};
+use xplm::scenery::{self, DrawInfo, Object, ObjectError, Probe, ProbeError, ProbeType};
 use xplm::{debugln, xplane_plugin};
 
-/// Where to ask the scenery library for objects. Library packages may restrict
-/// their objects to regions, so this must be where the objects will actually be
-/// used; reading `sim/aircraft/view/acf_lat`/`acf_lon` would be the dynamic
-/// version of these constants.
+/// Where to ask the scenery library for objects, and where to report magnetic
+/// variation for. Library packages may restrict their objects to regions, so a
+/// lookup must name where the objects will actually be used; reading
+/// `sim/aircraft/view/acf_lat`/`acf_lon` would be the dynamic version of these
+/// constants.
 const LOOKUP_LATITUDE: f32 = 47.45;
 const LOOKUP_LONGITUDE: f32 = -122.31;
 const LOOKUP_VIRTUAL_PATH: &str = "/airport/objects/*";
 
 /// How long to hold a loaded object before releasing it, in flight-loop calls.
 const HOLD_LOOPS: u32 = 300;
+
+/// Where to probe the terrain, in local coordinates: 300 m up and 100 m ahead
+/// of the aircraft, so what we find is the ground (or water) below it.
+const PROBE_POINT: Vector3<f32> = Vector3 {
+    x: 0.0,
+    y: 300.0,
+    z: -100.0,
+};
 
 /// Shared between the load callback and the flight loop: the callback may run
 /// long after `start()` has returned, so the `Object` is handed over through a
@@ -26,16 +36,94 @@ const HOLD_LOOPS: u32 = 300;
 /// it, and the object is purged once nothing else uses it either.
 type SharedObject = Rc<RefCell<Option<Object>>>;
 
-/// Reports the async load landing, shows where the object would be placed, then
-/// releases it after a few seconds.
-struct ObjectWatcher {
+/// Reports the async load landing, probes the terrain once, then releases the
+/// object after a few seconds.
+struct SceneryWatcher {
     object: SharedObject,
+    /// Created once and reused. Probes cache their queries, and the SDK advises
+    /// reusing them instead of allocating one per point or probing every frame.
+    probe: Option<Probe>,
     ticks: u32,
     reported: bool,
+    probed: bool,
 }
 
-impl FlightLoopCallback for ObjectWatcher {
+impl SceneryWatcher {
+    /// One probe of the terrain ahead of the aircraft, demonstrating hit mapping
+    /// and the difference between a miss and an API error.
+    fn probe_terrain(&mut self) {
+        self.probed = true;
+        let Some(probe) = self.probe.as_ref() else {
+            debugln!("[scenery] The simulator would not give us a terrain probe.");
+            return;
+        };
+
+        match probe.probe(PROBE_POINT) {
+            Ok(hit) => debugln!(
+                "[scenery] Probed ({}, {}, {}): ground at y={}, surface normal y={}, \
+                 terrain velocity ({}, {}, {}), {}",
+                PROBE_POINT.x,
+                PROBE_POINT.y,
+                PROBE_POINT.z,
+                hit.location.y,
+                hit.normal.y,
+                hit.velocity.x,
+                hit.velocity.y,
+                hit.velocity.z,
+                if hit.on_water { "water" } else { "land" }
+            ),
+            Err(ProbeError::Missed) => debugln!("[scenery] No terrain under that point."),
+            Err(e) => debugln!("[scenery] Probe call rejected: {}", e),
+        }
+    }
+
+    /// Shows the pose a placement API would take, and the two flavors of
+    /// magnetic conversion: headings at the aircraft's position, declination at
+    /// an arbitrary one.
+    fn report_pose_and_headings(&self, object: &Object) {
+        debugln!("[scenery] Object ready: {}", object.path());
+        // The pose any object-placing API takes. Instanced drawing is not
+        // wrapped yet, so this only shows the carrier type; `instance` will
+        // consume it when it lands.
+        let pose = DrawInfo {
+            x: 0.0,
+            y: 0.0,
+            z: -100.0,
+            pitch: 0.0,
+            heading: 90.0,
+            roll: 0.0,
+        };
+        debugln!(
+            "[scenery] Would place it at ({}, {}, {}) with heading {} true.",
+            pose.x,
+            pose.y,
+            pose.z,
+            pose.heading
+        );
+
+        let magnetic = scenery::deg_true_to_magnetic(pose.heading);
+        let round_trip = scenery::deg_magnetic_to_true(magnetic);
+        debugln!(
+            "[scenery] Heading {} true is {} magnetic (and {} again in true).",
+            pose.heading,
+            magnetic,
+            round_trip
+        );
+        debugln!(
+            "[scenery] Declination at ({}, {}) is {} degrees.",
+            LOOKUP_LATITUDE,
+            LOOKUP_LONGITUDE,
+            scenery::magnetic_variation(f64::from(LOOKUP_LATITUDE), f64::from(LOOKUP_LONGITUDE))
+        );
+    }
+}
+
+impl FlightLoopCallback for SceneryWatcher {
     fn flight_loop(&mut self, state: &mut LoopState) {
+        if !self.probed {
+            self.probe_terrain();
+        }
+
         let borrowed = self.object.borrow();
         let Some(object) = borrowed.as_ref() else {
             // Still loading (or the load failed); check again next loop.
@@ -45,25 +133,7 @@ impl FlightLoopCallback for ObjectWatcher {
 
         if !self.reported {
             self.reported = true;
-            debugln!("[scenery] Object ready: {}", object.path());
-            // The pose any object-placing API takes. Instanced drawing is not
-            // wrapped yet, so this only shows the carrier type; `instance` will
-            // consume it when it lands.
-            let pose = DrawInfo {
-                x: 0.0,
-                y: 0.0,
-                z: -100.0,
-                pitch: 0.0,
-                heading: 90.0,
-                roll: 0.0,
-            };
-            debugln!(
-                "[scenery] Would place it at ({}, {}, {}) with heading {}",
-                pose.x,
-                pose.y,
-                pose.z,
-                pose.heading
-            );
+            self.report_pose_and_headings(object);
         }
 
         self.ticks += 1;
@@ -131,10 +201,12 @@ impl Plugin for SceneryPlugin {
             }
         }
 
-        let mut flight_loop = FlightLoop::new(ObjectWatcher {
+        let mut flight_loop = FlightLoop::new(SceneryWatcher {
             object,
+            probe: Probe::new(ProbeType::Y),
             ticks: 0,
             reported: false,
+            probed: false,
         });
         flight_loop.schedule_immediate();
 
@@ -148,7 +220,7 @@ impl Plugin for SceneryPlugin {
             name: String::from("Rust XPLM Scenery Example"),
             signature: String::from("org.samcrow.xplm.examples.scenery"),
             description: String::from(
-                "Looks up a scenery-library object and loads it asynchronously",
+                "Loads a scenery-library object asynchronously and probes the terrain",
             ),
         }
     }
