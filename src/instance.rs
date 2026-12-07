@@ -972,10 +972,12 @@ mod tests {
     fn datarefs_are_built_from_any_iterator() {
         let from_array = InstanceDatarefs::new(["sim/peX", "sim/peY"]).unwrap();
         let owned = vec!["sim/peX".to_string(), "sim/peY".to_string()];
-        let from_strings = InstanceDatarefs::new(owned).unwrap();
+        let from_strings = InstanceDatarefs::new(owned.clone()).unwrap();
         let names = ["sim/peX", "sim/peY"];
         let from_iterator = InstanceDatarefs::new(names.iter().copied()).unwrap();
-        let from_borrowed = InstanceDatarefs::new(names.iter().map(|id| *id)).unwrap();
+        // `&String` items: the bound is `AsRef<str>`, and a caller holding owned
+        // strings passes references to them rather than giving them up.
+        let from_borrowed = InstanceDatarefs::new(owned.iter()).unwrap();
         let trimmed =
             InstanceDatarefs::new([" sim/peX ", " sim/peY "].iter().map(|id| id.trim())).unwrap();
 
@@ -990,8 +992,7 @@ mod tests {
     #[test]
     fn datarefs_reject_an_interior_nul_and_report_the_index() {
         let error = InstanceDatarefs::new(["sim/ok", "bad\0id", "sim/also_ok"])
-            .err()
-            .expect("a NUL byte must be rejected");
+            .expect_err("a NUL byte must be rejected");
         match error {
             InstanceDatarefsError::InteriorNul { index, .. } => assert_eq!(index, 1),
         }
@@ -1077,8 +1078,7 @@ mod tests {
         let before_destroy = destroys();
 
         let error = Instance::new(object, Rc::new(InstanceDatarefs::default()))
-            .err()
-            .expect("a null return must be an error");
+            .expect_err("a null return must be an error");
         assert!(matches!(error, Error::CreateFailed));
         assert_eq!(creates() - before_create, 1);
         // A failed creation must not schedule a destroy for a handle that does
@@ -1233,8 +1233,7 @@ mod tests {
 
         let error = instance
             .set_position(&DrawInfo::default(), &[1.0])
-            .err()
-            .expect("one float for two datarefs must be rejected");
+            .expect_err("one float for two datarefs must be rejected");
         assert_eq!(
             error.to_string(),
             "position data length 1 != registered datarefs 2"
@@ -1453,9 +1452,7 @@ mod tests {
         let options = test_options(Vec::new(), Rc::new(InstanceDatarefs::default()));
         let before = create_exes();
 
-        let error = Instance::new_ex(&options)
-            .err()
-            .expect("no objects is invalid");
+        let error = Instance::new_ex(&options).expect_err("no objects is invalid");
         assert!(matches!(error, Error::EmptyObjectList));
         assert_eq!(create_exes() - before, 0);
     }
