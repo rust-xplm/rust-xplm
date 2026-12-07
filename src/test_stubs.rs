@@ -135,7 +135,7 @@ fn create_test_drs() -> HashMap<CString, Pin<Box<TestData>>> {
 /// Stub for `XPLMDebugString`: forwards plugin log output (e.g. from the
 /// `debugln!` macro) to stderr so it is visible with `cargo test -- --nocapture`.
 #[unsafe(no_mangle)]
-pub extern "C" fn XPLMDebugString(message: *const c_char) {
+pub unsafe extern "C" fn XPLMDebugString(message: *const c_char) {
     let message = unsafe { CStr::from_ptr(message) };
     eprintln!("[XPLMDebugString] {}", message.to_string_lossy());
 }
@@ -156,7 +156,7 @@ pub extern "C" fn XPLMGetDataRefTypes(dr: XPLMDataRef) -> XPLMDataTypeID {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn XPLMFindDataRef(name: *const c_char) -> XPLMDataRef {
+pub unsafe extern "C" fn XPLMFindDataRef(name: *const c_char) -> XPLMDataRef {
     let name = unsafe { CStr::from_ptr(name) };
     let mut datarefs = STUB_DATAREFS.lock().unwrap();
     let datarefs = datarefs.get_or_insert_with(create_test_drs);
@@ -358,7 +358,7 @@ impl_vector_dr_accessors!(
 
 #[allow(trivial_casts)]
 #[unsafe(no_mangle)]
-pub extern "C" fn XPLMRegisterDataAccessor(
+pub unsafe extern "C" fn XPLMRegisterDataAccessor(
     name: *const c_char,
     typ: XPLMDataTypeID,
     writable: c_int,
