@@ -43,13 +43,14 @@
 //! Flight initialization and user-aircraft placement (wraps `XPLMPlanes.h`).
 //!
 //! The core of this module is the X-Plane 4.3.0 flight initialization API:
-//! [`init_flight`] ends the user's current flight and starts a new one from a
-//! JSON configuration, and [`update_flight`] modifies parameters of the
-//! ongoing flight. Both take the configuration in the format specified by the
-//! [X-Plane Flight Initialization API article][spec] and return a typed
-//! [`InitError`] on failure; detailed human-readable diagnostics are sent to
-//! the crate's error callback (see [`crate::error`]), never through the return
-//! value.
+//! [`init_flight`](crate::flight::init_flight) ends the user's current
+//! flight and starts a new one from a JSON configuration, and
+//! [`update_flight`](crate::flight::update_flight) modifies parameters of
+//! the ongoing flight. Both take the configuration in the format specified
+//! by the [X-Plane Flight Initialization API article][spec] and return a
+//! typed [`InitError`](crate::flight::InitError) on failure; detailed
+//! human-readable diagnostics are sent to the crate's error callback (see
+//! [`crate::error`]), never through the return value.
 //!
 //! [spec]: https://developer.x-plane.com/article/flight-initialization-api/
 //!
@@ -60,10 +61,14 @@
 //! # Call site restrictions
 //!
 //! The X-Plane SDK forbids initializing a flight from most plugin contexts.
-//! Every flight-placing function in this module ([`init_flight`] /
-//! [`update_flight`] - directly or via the [`config`] helpers - as well as
-//! the legacy [`set_users_aircraft`], [`place_user_at_airport`] and
-//! [`place_user_at_location`]) may only be called from:
+//! Every flight-placing function in this module
+//! ([`init_flight`](crate::flight::init_flight) /
+//! [`update_flight`](crate::flight::update_flight) - directly or via the
+//! `config` helpers - as well as the legacy
+//! [`set_users_aircraft`](crate::flight::set_users_aircraft),
+//! [`place_user_at_airport`](crate::flight::place_user_at_airport) and
+//! [`place_user_at_location`](crate::flight::place_user_at_location)) may
+//! only be called from:
 //!
 //! * command handlers,
 //! * menu handlers,
@@ -207,7 +212,8 @@ pub unsafe fn update_flight<S: AsRef<str>>(config_json: S) -> Result<(), InitErr
 ///
 /// **Warning:** unlike most of this crate, this takes a **full** filesystem
 /// path (including the `.acf` extension), not a path relative to the X-Plane
-/// folder. Prefix relative paths yourself using [`crate::paths`].
+/// folder (contrast [`crate::scenery`], whose object paths are relative).
+/// Prefix relative paths with your X-Plane installation folder yourself.
 ///
 /// # Safety
 ///

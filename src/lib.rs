@@ -13,10 +13,12 @@
 //!   flight-initialization JSON format. Requires `xplm430`; adds dependencies
 //!   on the [`serde`](https://crates.io/crates/serde) and
 //!   [`serde_json`](https://crates.io/crates/serde_json) crates.
-//! - `uom_conv` -- Enables the [`crate::uom_typed_dataref!`] dataref. This adds
-//!   a dependency on the [`uom`] crate.
+//! - `uom_conv` -- Enables the `uom_typed_dataref!` macro and the `uom`-typed
+//!   `geometry::GeoPos3` conversions. This adds a dependency on the
+//!   [`uom`](https://crates.io/crates/uom) crate.
 //! - `number_validation` -- Enables the `NormalFloat` and `Range*` validators in
-//!   [`crate::data::validated::validator`]. This adds a dependency on the [`num`] crate.
+//!   [`crate::data::validated::validator`]. This adds a dependency on the
+//!   [`num`](https://crates.io/crates/num) crate.
 
 extern crate xplm_sys;
 

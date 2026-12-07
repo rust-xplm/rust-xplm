@@ -44,17 +44,19 @@
 //! `XPLMSound.h`).
 //!
 //! This covers the SDK's "basic wrapper" path: play an in-memory PCM16 buffer
-//! on one of X-Plane's [`AudioBus`]es, position it in 3-D, adjust its volume,
-//! pitch, fade distances and directional cone, and stop it — all without
-//! linking to FMOD. The native FMOD access points in this header are not
-//! usable through the generated bindings and are intentionally out of scope.
+//! on one of X-Plane's [`AudioBus`](crate::sound::AudioBus)es, position it in
+//! 3-D, adjust its volume, pitch, fade distances and directional cone, and stop
+//! it — all without linking to FMOD. The native FMOD access points in this
+//! header are not usable through the generated bindings and are intentionally
+//! out of scope.
 //!
-//! Playback is started with [`SoundChannel::play`], which returns an RAII
-//! [`SoundChannel`] handle. The PCM data is shared, not copied: the handle
-//! keeps an [`Rc`] clone of the caller's buffer alive for as long as X-Plane
-//! could read it, which also makes the bytes impossible to mutate while any
-//! play is live. The same buffer can back any number of plays by cloning the
-//! `Rc`.
+//! Playback is started with
+//! [`SoundChannel::play`](crate::sound::SoundChannel::play), which returns an
+//! RAII [`SoundChannel`](crate::sound::SoundChannel) handle. The PCM data is
+//! shared, not copied: the handle keeps an [`Rc`](std::rc::Rc) clone of the
+//! caller's buffer alive for as long as X-Plane could read it, which also makes
+//! the bytes impossible to mutate while any play is live. The same buffer can
+//! back any number of plays by cloning the `Rc`.
 //!
 //! # Example
 //! ```no_run

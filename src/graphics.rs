@@ -162,6 +162,24 @@ pub fn draw_string<S: AsRef<str>>(
 /// convert only where lat/lon is really needed. Narrowing the result to
 /// [`GeoPos3`] at `f32` precision costs more again, and is fallible - as is
 /// narrowing the local [`Vector3`] back to `f32`.
+///
+/// ```no_run
+/// use xplm::graphics;
+/// use xplm::geometry::{GeoPos3, Vector3};
+///
+/// # fn report(local_hit: Vector3<f32>) {
+/// // What a terrain probe or a placement pose gives you is single-precision
+/// // local meters; widening is lossless, so the conversion can take it.
+/// let local: Vector3<f64> = local_hit.into();
+/// let world: GeoPos3<f64, f64> = graphics::local_to_world(local);
+/// xplm::debugln!(
+///     "[graphics] lat {}, lon {}, elevation {} m MSL",
+///     world.latitude,
+///     world.longitude,
+///     world.elevation
+/// );
+/// # }
+/// ```
 pub fn local_to_world(local: Vector3<f64>) -> GeoPos3<f64, f64> {
     let mut world = GeoPos3::default();
     unsafe {
@@ -201,6 +219,23 @@ pub fn local_to_world(local: Vector3<f64>) -> GeoPos3<f64, f64> {
 /// that the *world* half of the pair is the less precise one, so a
 /// world → local → world round trip is not exact either. See
 /// [`local_to_world`] for what the local-to-world direction costs.
+///
+/// ```no_run
+/// use xplm::graphics;
+/// use xplm::geometry::GeoPos3;
+///
+/// // Anywhere you have lat/lon and a meters-MSL height - a waypoint, a saved
+/// // position, another plugin's dataref - becomes a local offset you can draw
+/// // or probe with.
+/// let waypoint = GeoPos3::new(47.45_f64, -122.31, 128.5);
+/// let local = graphics::world_to_local(waypoint);
+/// xplm::debugln!(
+///     "[graphics] waypoint is at local ({}, {}, {}) m",
+///     local.x,
+///     local.y,
+///     local.z
+/// );
+/// ```
 pub fn world_to_local(world: GeoPos3<f64, f64>) -> Vector3<f64> {
     let mut local = Vector3::default();
     unsafe {

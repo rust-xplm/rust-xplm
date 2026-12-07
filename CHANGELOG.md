@@ -40,6 +40,12 @@
 * Added the `coordinates` example plugin, which tracks the moving local origin in
   geographic coordinates and shows the local/world round trip, the fallible `f32`
   narrowing and its precision limits
+* `graphics` gained a module doc plus runnable examples for both coordinate
+  conversions, and the crate's rustdoc intra-doc links now resolve cleanly:
+  module banners spell out links to their own items (rustdoc resolves a module
+  banner from the crate root, because `lib.rs` also documents the module), and
+  the feature-flag docs link to the optional dependencies the way
+  `flight_config` already did
 
 * Added the `flight` module wrapping `XPLMPlanes.h` flight initialization:
   `init_flight`/`update_flight` (SDK 4.3.0, `xplm430`) take the
