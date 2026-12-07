@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use xplm::flight_loop::{FlightLoop, FlightLoopCallback, LoopState};
-use xplm::geometry::Vector3;
+use xplm::geometry::{EulerAngles, Vector3};
 use xplm::plugin::{Plugin, PluginInfo};
 use xplm::scenery::{self, DrawInfo, Object, ObjectError, Probe, ProbeError, ProbeType};
 use xplm::{debugln, xplane_plugin};
@@ -82,30 +82,26 @@ impl SceneryWatcher {
     /// an arbitrary one.
     fn report_pose_and_headings(&self, object: &Object) {
         debugln!("[scenery] Object ready: {}", object.path());
-        // The pose any object-placing API takes. Instanced drawing is not
-        // wrapped yet, so this only shows the carrier type; `instance` will
-        // consume it when it lands.
-        let pose = DrawInfo {
-            x: 0.0,
-            y: 0.0,
-            z: -100.0,
-            pitch: 0.0,
-            heading: 90.0,
-            roll: 0.0,
-        };
+        // The pose any object-placing API takes, including `instance`'s:
+        // a position and an orientation, both in the crate's shared geometry
+        // types. Turning right by heading puts the object due east.
+        let pose = DrawInfo::new(
+            Vector3::new(0.0, 0.0, -100.0),
+            EulerAngles::new(90.0, 0.0, 0.0),
+        );
         debugln!(
             "[scenery] Would place it at ({}, {}, {}) with heading {} true.",
-            pose.x,
-            pose.y,
-            pose.z,
-            pose.heading
+            pose.position.x,
+            pose.position.y,
+            pose.position.z,
+            pose.orientation.heading
         );
 
-        let magnetic = scenery::deg_true_to_magnetic(pose.heading);
+        let magnetic = scenery::deg_true_to_magnetic(pose.orientation.heading);
         let round_trip = scenery::deg_magnetic_to_true(magnetic);
         debugln!(
             "[scenery] Heading {} true is {} magnetic (and {} again in true).",
-            pose.heading,
+            pose.orientation.heading,
             magnetic,
             round_trip
         );

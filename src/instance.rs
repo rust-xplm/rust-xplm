@@ -325,7 +325,10 @@ impl CoordinateSpace {
 pub struct InstanceObject {
     /// Shared, because one loaded object normally backs many instances.
     pub object: Rc<Object>,
-    /// Position relative to the instance origin, in instance-local meters.
+    /// Where this object sits relative to the instance origin, in instance-local
+    /// meters. Named `offset` rather than `position` because it is relative to that
+    /// origin; the group's own place is the `DrawInfo::position` given to
+    /// [`Instance::set_position`], which every object in the instance shares.
     pub offset: Vector3<f32>,
     /// Rotation relative to the instance, in degrees; [`EulerAngles`] gives the
     /// order the three compose in and the sign conventions (positive roll is right
@@ -489,6 +492,9 @@ impl Instance {
 
     /// Move the instance and push its dataref values.
     ///
+    /// `pos` is where it goes and how it is turned, in the same local meters and
+    /// degrees as every other pose in the crate - see [`DrawInfo`].
+    ///
     /// `data` must hold exactly one float per registered dataref, in the
     /// registration order reported by [`Instance::datarefs`];
     /// [`InstanceDatarefs::block`] builds one.
@@ -625,6 +631,9 @@ pub enum Error {
 #[allow(non_snake_case)]
 mod tests {
     use super::*;
+    // `super` imports these only for the 4.4.0 API, and the pose tests below need
+    // them on every rung.
+    use crate::geometry::{EulerAngles, Vector3};
     use std::ffi::CStr;
     // `super`'s own `c_int` import is feature-gated, so the test harness needs its
     // own regardless of the rung.
@@ -1183,14 +1192,13 @@ mod tests {
         let mut instance = Instance::new(object, refs).unwrap();
         DATA_LEN_HINT.store(2, Ordering::SeqCst);
 
-        let pose = DrawInfo {
-            x: 1.5,
-            y: -2.5,
-            z: 3.5,
-            pitch: 4.5,
-            heading: 90.5,
-            roll: -6.5,
-        };
+        // Distinct per component, and `EulerAngles` is (heading, pitch, roll) while
+        // `XPLMDrawInfo_t` is (pitch, heading, roll): the marshaling has to reorder
+        // them, not just copy six floats.
+        let pose = DrawInfo::new(
+            Vector3::new(1.5, -2.5, 3.5),
+            EulerAngles::new(90.5, 4.5, -6.5),
+        );
         let before = set_positions();
         instance.set_position(&pose, &[7.0, -3.0]).unwrap();
 
@@ -1268,14 +1276,10 @@ mod tests {
         let mut instance = Instance::new(object, refs).unwrap();
         DATA_LEN_HINT.store(1, Ordering::SeqCst);
 
-        let pose = crate::scenery::DrawInfoDouble {
-            x: 1.25,
-            y: 2.5,
-            z: -3.75,
-            pitch: 0.125,
-            heading: 359.5,
-            roll: -0.5,
-        };
+        let pose = crate::scenery::DrawInfoDouble::new(
+            Vector3::new(1.25, 2.5, -3.75),
+            EulerAngles::new(359.5, 0.125, -0.5),
+        );
         instance
             .set_position_double(&pose, &[9.0])
             .expect("the double-pose variant is xplm420");

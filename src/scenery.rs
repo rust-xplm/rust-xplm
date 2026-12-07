@@ -62,7 +62,8 @@
 //!   simulator's library offers at a position.
 //! * [`DrawInfo`](crate::scenery::DrawInfo) (and
 //!   [`DrawInfoDouble`](crate::scenery::DrawInfoDouble) with `xplm420`) is the
-//!   shared position/orientation carrier for anything that places an object.
+//!   pose - `position` plus `orientation`, in the crate's shared geometry types -
+//!   that anything placing an object takes.
 //!
 //! # Terrain probing
 //!
@@ -110,6 +111,8 @@
 use std::ffi::{CStr, CString};
 use std::mem;
 use std::os::raw::{c_char, c_int, c_void};
+
+use crate::geometry::{EulerAngles, Vector3};
 
 mod magnetic;
 mod terrain;
@@ -429,31 +432,46 @@ unsafe extern "C" fn library_enumerator_trampoline(
 }
 
 /// Position and orientation of an object in local (OpenGL/tangent-plane)
-/// coordinates, in the field order of the SDK's `XPLMDrawInfo_t`.
+/// coordinates: the pose taken by everything that places an object, including
+/// [`Instance::set_position`](crate::instance::Instance::set_position).
 ///
-/// Positions are meters; `pitch` (positive is up), `heading` (clockwise) and
-/// `roll` (positive is right wing down) are degrees - the same conventions
-/// [`crate::geometry::EulerAngles`] documents for the shared type.
+/// Both halves are the crate's shared geometry types, so a pose, a [`ProbeHit`]
+/// and an instance's part offsets are all one vocabulary. Units are X-Plane's:
+/// `position` is **meters** along the local frame's axes and `orientation` is
+/// **degrees**, composed heading-then-pitch-then-roll;
+/// [`crate::geometry::Vector3`] and [`crate::geometry::EulerAngles`] document the
+/// axes, the composition order and the signs (including which axis counts as up).
+///
+/// Converting to the SDK's `XPLMDrawInfo_t` assigns by field name, so nothing here
+/// depends on the order the C struct happens to list its six values in.
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
 pub struct DrawInfo {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-    pub pitch: f32,
-    pub heading: f32,
-    pub roll: f32,
+    /// Where the object goes, in local meters
+    pub position: Vector3<f32>,
+    /// How it is turned, in degrees
+    pub orientation: EulerAngles<f32>,
+}
+
+impl DrawInfo {
+    /// Creates a pose from a position and an orientation
+    pub fn new(position: Vector3<f32>, orientation: EulerAngles<f32>) -> Self {
+        DrawInfo {
+            position,
+            orientation,
+        }
+    }
 }
 
 impl From<DrawInfo> for xplm_sys::XPLMDrawInfo_t {
     fn from(info: DrawInfo) -> Self {
         xplm_sys::XPLMDrawInfo_t {
             structSize: mem::size_of::<xplm_sys::XPLMDrawInfo_t>() as c_int,
-            x: info.x,
-            y: info.y,
-            z: info.z,
-            pitch: info.pitch,
-            heading: info.heading,
-            roll: info.roll,
+            x: info.position.x,
+            y: info.position.y,
+            z: info.position.z,
+            pitch: info.orientation.pitch,
+            heading: info.orientation.heading,
+            roll: info.orientation.roll,
         }
     }
 }
@@ -463,12 +481,21 @@ impl From<DrawInfo> for xplm_sys::XPLMDrawInfo_t {
 #[cfg(feature = "xplm420")]
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
 pub struct DrawInfoDouble {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-    pub pitch: f64,
-    pub heading: f64,
-    pub roll: f64,
+    /// Where the object goes, in local meters
+    pub position: Vector3<f64>,
+    /// How it is turned, in degrees
+    pub orientation: EulerAngles<f64>,
+}
+
+#[cfg(feature = "xplm420")]
+impl DrawInfoDouble {
+    /// Creates a pose from a position and an orientation
+    pub fn new(position: Vector3<f64>, orientation: EulerAngles<f64>) -> Self {
+        DrawInfoDouble {
+            position,
+            orientation,
+        }
+    }
 }
 
 #[cfg(feature = "xplm420")]
@@ -476,12 +503,12 @@ impl From<DrawInfoDouble> for xplm_sys::XPLMDrawInfoDouble_t {
     fn from(info: DrawInfoDouble) -> Self {
         xplm_sys::XPLMDrawInfoDouble_t {
             structSize: mem::size_of::<xplm_sys::XPLMDrawInfoDouble_t>() as c_int,
-            x: info.x,
-            y: info.y,
-            z: info.z,
-            pitch: info.pitch,
-            heading: info.heading,
-            roll: info.roll,
+            x: info.position.x,
+            y: info.position.y,
+            z: info.position.z,
+            pitch: info.orientation.pitch,
+            heading: info.orientation.heading,
+            roll: info.orientation.roll,
         }
     }
 }
@@ -901,14 +928,10 @@ mod tests {
 
     #[test]
     fn draw_info_marshals_with_struct_size() {
-        let info = DrawInfo {
-            x: 1.0,
-            y: 2.0,
-            z: 3.0,
-            pitch: 4.0,
-            heading: 5.0,
-            roll: 6.0,
-        };
+        // A distinct value per component, so a mis-named half or a transposed axis
+        // cannot pass: the C struct lists `pitch, heading, roll` and this type does
+        // not, which is precisely what this conversion has to get right.
+        let info = DrawInfo::new(Vector3::new(1.0, 2.0, 3.0), EulerAngles::new(5.0, 4.0, 6.0));
         let sys: xplm_sys::XPLMDrawInfo_t = info.into();
         assert_eq!(
             sys.structSize,
@@ -921,14 +944,10 @@ mod tests {
     #[cfg(feature = "xplm420")]
     #[test]
     fn draw_info_double_marshals_with_struct_size() {
-        let info = DrawInfoDouble {
-            x: 1.5,
-            y: -2.5,
-            z: 3.5,
-            pitch: 4.5,
-            heading: 5.5,
-            roll: 6.5,
-        };
+        let info = DrawInfoDouble::new(
+            Vector3::new(1.5, -2.5, 3.5),
+            EulerAngles::new(5.5, 4.5, 6.5),
+        );
         let sys: xplm_sys::XPLMDrawInfoDouble_t = info.into();
         assert_eq!(
             sys.structSize,

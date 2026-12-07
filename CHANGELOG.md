@@ -38,8 +38,9 @@
   reference needs a fallible SDK call - so it is shared with `Rc` or duplicated
   with `try_clone`. `lookup_objects` expands a scenery-library virtual path into
   the `Vec<String>` of paths the library offers at a position, ready to hand to
-  `Object::load`. `DrawInfo` and `DrawInfoDouble` (`xplm420`) are the shared
-  position/orientation carriers for object placement
+  `Object::load`. `DrawInfo` and `DrawInfoDouble` (`xplm420`) carry the pose every
+  object placement takes, as `position: Vector3<T>` plus `orientation:
+  EulerAngles<T>`
 * Extended the `scenery` module with the rest of `XPLMScenery.h`: `Probe`
   reports the physical scenery mesh under a point - terrain height, surface
   normal, terrain velocity and water vs land - as a typed `ProbeHit` or

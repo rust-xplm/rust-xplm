@@ -5,6 +5,7 @@ use std::rc::Rc;
 use xplm::data::owned::OwnedData;
 use xplm::data::ReadWrite;
 use xplm::flight_loop::{FlightLoop, FlightLoopCallback, LoopState};
+// Both are needed for a plain `DrawInfo`, not only for the 4.4.0 group below.
 use xplm::geometry::{EulerAngles, Vector3};
 #[cfg(feature = "xplm440")]
 use xplm::instance::{CoordinateSpace, InstanceObject, InstanceOptions};
@@ -63,15 +64,12 @@ impl InstanceWatcher {
         let mut block = self.datarefs.block();
         block[slot] = (self.ticks as f32) * 0.1;
 
-        let pose = DrawInfo {
-            x: 0.0,
-            y: 10.0,
-            // Two objects of the same `.obj`, 20 m apart, driven independently.
-            z: -50.0,
-            pitch: 0.0,
-            heading: (self.ticks as f32) * 2.0,
-            roll: 0.0,
-        };
+        // One pose for both instances, with the heading sweeping over time; each
+        // instance gets its own offset from it below.
+        let pose = DrawInfo::new(
+            Vector3::new(0.0, 10.0, -50.0),
+            EulerAngles::new((self.ticks as f32) * 2.0, 0.0, 0.0),
+        );
 
         for (index, instance) in self.instances.iter_mut().enumerate() {
             // `set_position` is main-thread, in a callback, and must never be
@@ -123,7 +121,7 @@ impl FlightLoopCallback for InstanceWatcher {
 /// Offsets `pose` along Z, so the two instances sit apart from each other.
 fn shifted(pose: &DrawInfo, index: usize) -> DrawInfo {
     let mut pose = *pose;
-    pose.z -= 20.0 * index as f32;
+    pose.position.z -= 20.0 * index as f32;
     pose
 }
 
