@@ -42,13 +42,12 @@
 
 //! Flight initialization and user-aircraft placement (wraps `XPLMPlanes.h`).
 //!
-//! The core of this module is the X-Plane 4.3.0 flight initialization API:
-//! [`init_flight`](crate::flight::init_flight) ends the user's current
-//! flight and starts a new one from a JSON configuration, and
-//! [`update_flight`](crate::flight::update_flight) modifies parameters of
-//! the ongoing flight. Both take the configuration in the format specified
-//! by the [X-Plane Flight Initialization API article][spec] and return a
-//! typed [`InitError`](crate::flight::InitError) on failure; detailed
+//! The core of this module is the X-Plane 4.3.0 flight initialization API
+//! (functions requiring `xplm430`): `init_flight` ends the user's current flight
+//! and starts a new one from a JSON configuration, and `update_flight` modifies
+//! parameters of the ongoing flight. Both take the configuration in the format
+//! specified by the [X-Plane Flight Initialization API article][spec] and return
+//! a typed `InitError` on failure; detailed
 //! human-readable diagnostics are sent to the crate's error callback (see
 //! [`crate::error`]), never through the return value.
 //!
@@ -62,8 +61,7 @@
 //!
 //! The X-Plane SDK forbids initializing a flight from most plugin contexts.
 //! Every flight-placing function in this module
-//! ([`init_flight`](crate::flight::init_flight) /
-//! [`update_flight`](crate::flight::update_flight) - directly or via the
+//! (`init_flight` / `update_flight`, `xplm430` - directly or via the
 //! `config` helpers - as well as the legacy
 //! [`set_users_aircraft`](crate::flight::set_users_aircraft),
 //! [`place_user_at_airport`](crate::flight::place_user_at_airport) and
@@ -187,16 +185,16 @@ pub unsafe fn init_flight<S: AsRef<str>>(config_json: S) -> Result<(), InitError
 
 /// Update the user's ongoing flight, modifying some flight parameters.
 ///
-/// `config_json` uses the same JSON format as [`init_flight`] (see the
+/// `config_json` uses the same JSON format as `init_flight` (see the
 /// [spec][spec]); all keys are optional in an update, and omitted keys leave
 /// the corresponding parameters unchanged. The start location and aircraft
-/// cannot be changed by an update - those require [`init_flight`].
+/// cannot be changed by an update - those require `init_flight`.
 ///
 /// [spec]: https://developer.x-plane.com/article/flight-initialization-api/
 ///
 /// # Safety
 ///
-/// Identical to [`init_flight`]: command handlers, menu handlers, UI
+/// Identical to `init_flight`: command handlers, menu handlers, UI
 /// handlers, or the pre-flightmodel processing callback only, on the main
 /// thread. Calling it from any other context can result in undefined
 /// behavior inside the simulator.
@@ -210,7 +208,7 @@ pub unsafe fn update_flight<S: AsRef<str>>(config_json: S) -> Result<(), InitErr
 /// Change the user's aircraft.
 ///
 /// Note that this reinitializes the user to be on the nearest airport's first
-/// runway; prefer [`init_flight`] (xplm430) for full control over
+/// runway; prefer `init_flight` (xplm430) for full control over
 /// initialization.
 ///
 /// **Warning:** unlike most of this crate, this takes a **full** filesystem
@@ -221,7 +219,7 @@ pub unsafe fn update_flight<S: AsRef<str>>(config_json: S) -> Result<(), InitErr
 /// # Safety
 ///
 /// This initializes a flight, so the same call-site restrictions as for
-/// [`init_flight`] apply: command handlers, menu handlers, UI handlers, or
+/// `init_flight` (xplm430) apply: command handlers, menu handlers, UI handlers, or
 /// the **pre**-flightmodel processing callback only, on the main thread.
 /// Calling it from any other context (notably the post-flightmodel processing
 /// callback, dataref get/set handlers, or any drawing callback) can result in
@@ -241,12 +239,12 @@ pub unsafe fn set_users_aircraft(acf_path: &str) {
 /// Place the user at an airport, specified by its X-Plane airport ID (e.g.
 /// `KBOS`).
 ///
-/// Prefer [`init_flight`] (xplm430) for full control over initialization.
+/// Prefer `init_flight` (xplm430) for full control over initialization.
 ///
 /// # Safety
 ///
 /// This initializes a flight, so the same call-site restrictions as for
-/// [`init_flight`] apply: command handlers, menu handlers, UI handlers, or
+/// `init_flight` (xplm430) apply: command handlers, menu handlers, UI handlers,
 /// the **pre**-flightmodel processing callback only, on the main thread.
 /// Calling it from any other context (notably the post-flightmodel processing
 /// callback, dataref get/set handlers, or any drawing callback) can result in
@@ -268,12 +266,12 @@ pub unsafe fn place_user_at_airport(airport_id: &str) {
 ///
 /// As with in-air starts from the X-Plane UI, the aircraft always starts with
 /// its engines running, regardless of the `sim/operation/prefs/startup_running`
-/// preference. Prefer [`init_flight`] (xplm430) for full control.
+/// preference. Prefer `init_flight` (xplm430) for full control.
 ///
 /// # Safety
 ///
 /// This initializes a flight, so the same call-site restrictions as for
-/// [`init_flight`] apply: command handlers, menu handlers, UI handlers, or
+/// `init_flight` (xplm430) apply: command handlers, menu handlers, UI handlers,
 /// the **pre**-flightmodel processing callback only, on the main thread.
 /// Calling it from any other context (notably the post-flightmodel processing
 /// callback, dataref get/set handlers, or any drawing callback) can result in

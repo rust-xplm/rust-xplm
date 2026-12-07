@@ -77,6 +77,11 @@
   banner from the crate root, because `lib.rs` also documents the module), and
   the feature-flag docs link to the optional dependencies the way
   `flight_config` already did
+* `cargo doc --no-deps` is now warning-free on every SDK feature rung, not just
+  the default one: docs compiled at a lower SDK level mention their higher-level
+  functions in plain code with the required feature named (`init_flight`,
+  `update_flight`, `InitError`, `DrawInfoDouble`) instead of linking to items
+  that rung does not build
 
 * Added the `flight` module wrapping `XPLMPlanes.h` flight initialization:
   `init_flight`/`update_flight` (SDK 4.3.0, `xplm430`) take the

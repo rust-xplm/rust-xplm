@@ -60,10 +60,9 @@
 //! * [`lookup_objects`](crate::scenery::lookup_objects) expands a
 //!   scenery-library virtual path into the list of loadable paths that the
 //!   simulator's library offers at a position.
-//! * [`DrawInfo`](crate::scenery::DrawInfo) (and
-//!   [`DrawInfoDouble`](crate::scenery::DrawInfoDouble) with `xplm420`) is the
-//!   pose - `position` plus `orientation`, in the crate's shared geometry types -
-//!   that anything placing an object takes.
+//! * [`DrawInfo`](crate::scenery::DrawInfo) (and `DrawInfoDouble` with `xplm420`)
+//!   is the pose - `position` plus `orientation`, in the crate's shared geometry
+//!   types - that anything placing an object takes.
 //!
 //! # Terrain probing
 //!
