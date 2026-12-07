@@ -478,6 +478,10 @@ impl From<DrawInfo> for xplm_sys::XPLMDrawInfo_t {
 
 /// Double-precision [`DrawInfo`], for positions that must stay exact across
 /// local coordinate system shifts (requires `xplm420`).
+///
+/// Both halves widen losslessly, so an `f32` pose becomes one of these by calling
+/// `.into()` on each half; no dedicated pose conversion is needed, and nothing is
+/// lost on the way.
 #[cfg(feature = "xplm420")]
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
 pub struct DrawInfoDouble {
@@ -939,6 +943,23 @@ mod tests {
         );
         assert_eq!((sys.x, sys.y, sys.z), (1.0, 2.0, 3.0));
         assert_eq!((sys.pitch, sys.heading, sys.roll), (4.0, 5.0, 6.0));
+    }
+
+    #[cfg(feature = "xplm420")]
+    #[test]
+    fn a_pose_widens_into_the_double_form_componentwise() {
+        // What `DrawInfoDouble`'s doc promises: no precision is lost on the way,
+        // and no conversion helper is needed.
+        let narrow = DrawInfo::new(
+            Vector3::new(1.5f32, -2.5, 3.5),
+            EulerAngles::new(90.5, 4.5, -6.5),
+        );
+        let wide = DrawInfoDouble {
+            position: narrow.position.into(),
+            orientation: narrow.orientation.into(),
+        };
+        assert_eq!(wide.position, Vector3::new(1.5f64, -2.5, 3.5));
+        assert_eq!(wide.orientation, EulerAngles::new(90.5f64, 4.5, -6.5));
     }
 
     #[cfg(feature = "xplm420")]

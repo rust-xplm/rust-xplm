@@ -24,9 +24,12 @@
   positive bringing the right wing down - rather than the order the SDK's structs
   list them, and the docs carry that composition order because it is not
   commutative. Like the other shared geometry types it is generic over its
-  component type, so plain floats mean degrees; with `uom_conv`,
-  `EulerAngles<Angle<SI<V>, V>>` converts to and from that plain form, reading and
-  writing degrees rather than the radians `uom` stores internally
+  component type, so plain floats mean degrees, `f32` widens to `f64` losslessly and
+  narrows back with a fallible `TryFrom` (`EulerAnglesPrecisionError`) for the
+  single-precision pose APIs, and `uom_conv` converts to and from
+  `EulerAngles<Angle<SI<V>, V>>`, reading and writing degrees rather than the radians
+  `uom` stores internally. `GeoPos3` also gained the `f32`-to-`f64` widening it
+  already documented, so every shared type now widens and narrows the same way
 * Added the `instance` example plugin, which registers one library object as two
   instances sharing a dataref set and animates both without a drawing callback
 * Added the `scenery` module wrapping `XPLMScenery.h` object loading: `Object`

@@ -264,7 +264,10 @@ impl TryFrom<Vector3<f64>> for Vector3<f32> {
 /// is reading a C triple into these fields positionally.
 ///
 /// As with [`GeoPos3`], the component type `T` decides what the units are: plain
-/// floats mean **degrees**, which is what every X-Plane API uses.
+/// floats mean **degrees**, which is what every X-Plane API uses. An `f32` triple
+/// widens losslessly to the `f64` form, so the double-precision pose API is
+/// reachable without giving up anything; the reverse is fallible, see the
+/// [`TryFrom`] impl below.
 ///
 /// The component types can also carry the units in the type system. With the
 /// `uom_conv` feature enabled, `EulerAngles<Angle<SI<f64>, f64>>` (quantities from
@@ -320,6 +323,65 @@ impl<T> From<(T, T, T)> for EulerAngles<T> {
     }
 }
 
+/// Widens single-precision rotations to double precision. This is lossless,
+/// which is why it is a `From` and not a `TryFrom`: it is how an `f32` pose
+/// becomes the double form that survives a local coordinate system shift.
+impl From<EulerAngles<f32>> for EulerAngles<f64> {
+    fn from(value: EulerAngles<f32>) -> Self {
+        Self {
+            heading: f64::from(value.heading),
+            pitch: f64::from(value.pitch),
+            roll: f64::from(value.roll),
+        }
+    }
+}
+
+/// Which component of an [`EulerAngles`] a narrowing conversion rejected.
+///
+/// Produced by `TryFrom<EulerAngles<f64>> for EulerAngles<f32>`; only the first
+/// offending component is reported, in the order the rotations are applied.
+#[derive(thiserror::Error, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum EulerAnglesPrecisionError {
+    /// The heading is not a finite number an `f32` can represent.
+    #[error("heading is not representable as an f32")]
+    Heading,
+    /// The pitch is not a finite number an `f32` can represent.
+    #[error("pitch is not representable as an f32")]
+    Pitch,
+    /// The roll is not a finite number an `f32` can represent.
+    #[error("roll is not representable as an f32")]
+    Roll,
+}
+
+/// Narrows rotations from `f64` to `f32` components, for handing an orientation
+/// to one of the single-precision APIs (`XPLMDrawInfo_t`,
+/// `XPLMInstanceObject_t`).
+///
+/// This is fallible because `f64` holds values an `f32` cannot. A component is
+/// rejected when it is not finite (`NaN` or one of the infinities) or when its
+/// magnitude exceeds [`f32::MAX`]; anything inside that range converts, exact or
+/// not.
+///
+/// As with the other narrowings, the check is about representability, not
+/// plausibility: a heading of 540° narrows without complaint, because deciding
+/// what counts as a sane angle stays the caller's business.
+impl TryFrom<EulerAngles<f64>> for EulerAngles<f32> {
+    type Error = EulerAnglesPrecisionError;
+
+    fn try_from(value: EulerAngles<f64>) -> Result<Self, Self::Error> {
+        let EulerAngles {
+            heading,
+            pitch,
+            roll,
+        } = value;
+        Ok(EulerAngles {
+            heading: narrow_to_f32(heading).ok_or(EulerAnglesPrecisionError::Heading)?,
+            pitch: narrow_to_f32(pitch).ok_or(EulerAnglesPrecisionError::Pitch)?,
+            roll: narrow_to_f32(roll).ok_or(EulerAnglesPrecisionError::Roll)?,
+        })
+    }
+}
+
 /// A geographic position on Earth: latitude, longitude and elevation.
 ///
 /// This packages the latitude-longitude-elevation triple that recurs through
@@ -334,8 +396,9 @@ impl<T> From<(T, T, T)> for EulerAngles<T> {
 /// elevation, and that is what the `GeoPos3<f64, f64>` values
 /// [`crate::graphics::local_to_world`] and
 /// [`crate::graphics::world_to_local`] exchange means. `GeoPos3<f32, f32>` uses
-/// the same units at `f32` precision; narrowing between the two is fallible,
-/// see the [`TryFrom`] impl below.
+/// the same units at `f32` precision: widening `f32` to `f64` is lossless (see
+/// the [`From`] impl below), narrowing is the fallible direction, see the
+/// [`TryFrom`] impl.
 ///
 /// The component types can also carry the units in the type system. With the
 /// `uom_conv` feature enabled, `GeoPos3<Angle<SI<f64>, f64>, Length<SI<f64>,
@@ -380,6 +443,19 @@ impl<L, E> From<(L, L, E)> for GeoPos3<L, E> {
     /// Converts a (latitude, longitude, elevation) triple into a position
     fn from((latitude, longitude, elevation): (L, L, E)) -> Self {
         GeoPos3::new(latitude, longitude, elevation)
+    }
+}
+
+/// Widens a single-precision geographic position to double precision. This is
+/// lossless, which is why it is a `From` and not a `TryFrom`; the reverse
+/// direction below is the fallible one.
+impl From<GeoPos3<f32, f32>> for GeoPos3<f64, f64> {
+    fn from(value: GeoPos3<f32, f32>) -> Self {
+        Self {
+            latitude: f64::from(value.latitude),
+            longitude: f64::from(value.longitude),
+            elevation: f64::from(value.elevation),
+        }
     }
 }
 
@@ -429,7 +505,7 @@ impl TryFrom<GeoPos3<f64, f64>> for GeoPos3<f32, f32> {
     }
 }
 
-/// The per-component check used by both narrowing conversions.
+/// The per-component check used by all three narrowing conversions.
 fn narrow_to_f32(value: f64) -> Option<f32> {
     if !value.is_finite() || value.abs() > f64::from(f32::MAX) {
         return None;
@@ -523,8 +599,8 @@ mod tests {
     use super::*;
 
     /// A component type that implements none of the derives' bounds, proving
-    /// that `Vector3` and `GeoPos3` place no requirements on their generic
-    /// arguments: nothing in either type needs `Debug`, `Copy` or `Default`.
+    /// that `Vector3`, `EulerAngles` and `GeoPos3` place no requirements on their
+    /// generic arguments: nothing in any of them needs `Debug`, `Copy` or `Default`.
     #[derive(Debug)]
     struct Opaque(&'static str);
 
@@ -632,6 +708,90 @@ mod tests {
     }
 
     #[test]
+    fn euler_angles_narrow_f64_to_f32_keeping_what_f32_can_hold() {
+        // Losing precision is the point of narrowing, so it happens silently...
+        let wide = EulerAngles::new(1.0f64 / 3.0, -122.309_998, f64::from(f32::MAX));
+        let narrow = EulerAngles::<f32>::try_from(wide).expect("everything is in range");
+        assert_eq!(
+            narrow,
+            EulerAngles::new(wide.heading as f32, wide.pitch as f32, wide.roll as f32)
+        );
+        // ...the boundary itself passes, because f32::MAX is representable...
+        assert_eq!(narrow.roll, f32::MAX);
+        assert_ne!(f64::from(narrow.heading), wide.heading);
+
+        // A value `f32` can hold exactly survives both widths untouched, which is
+        // what makes the pair safe to bounce across the f32/f64 API boundary.
+        let exact = EulerAngles::new(90.5f64, -1.25, 0.0);
+        assert_eq!(
+            EulerAngles::<f64>::from(EulerAngles::<f32>::try_from(exact).unwrap()),
+            exact
+        );
+    }
+
+    #[test]
+    fn euler_angles_narrowing_rejects_unrepresentable_components() {
+        let out_of_range = f64::from(f32::MAX) * 2.0;
+        let bad_values = [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, out_of_range];
+
+        for bad in bad_values {
+            let heading = EulerAngles::<f32>::try_from(EulerAngles::new(bad, 0.0, 0.0));
+            assert_eq!(
+                heading.err(),
+                Some(EulerAnglesPrecisionError::Heading),
+                "heading {bad} should not narrow"
+            );
+
+            let pitch = EulerAngles::<f32>::try_from(EulerAngles::new(0.0, bad, 0.0));
+            assert_eq!(
+                pitch.err(),
+                Some(EulerAnglesPrecisionError::Pitch),
+                "pitch {bad} should not narrow"
+            );
+
+            let roll = EulerAngles::<f32>::try_from(EulerAngles::new(0.0, 0.0, bad));
+            assert_eq!(
+                roll.err(),
+                Some(EulerAnglesPrecisionError::Roll),
+                "roll {bad} should not narrow"
+            );
+        }
+    }
+
+    #[test]
+    fn euler_angles_narrowing_reports_the_first_offending_component() {
+        // First in composition order, which is also the field order here.
+        let wide = EulerAngles::new(0.0, f64::from(f32::MAX) * 2.0, f64::NAN);
+        assert_eq!(
+            EulerAngles::<f32>::try_from(wide).err(),
+            Some(EulerAnglesPrecisionError::Pitch)
+        );
+
+        let wide = EulerAngles::new(f64::NAN, f64::from(f32::MAX) * 2.0, 0.0);
+        assert_eq!(
+            EulerAngles::<f32>::try_from(wide).err(),
+            Some(EulerAnglesPrecisionError::Heading)
+        );
+    }
+
+    #[test]
+    fn euler_angles_widen_f32_to_f64_without_losing_bits() {
+        // Same contract as the vector's: the f32 value survives exactly, which a
+        // degree value read out of a `uom` angle or an f32 pose relies on.
+        let narrow = EulerAngles::new(270.0f32, 0.1, -f32::MAX);
+        let wide: EulerAngles<f64> = narrow.into();
+        assert_eq!(
+            wide,
+            EulerAngles::new(
+                f64::from(narrow.heading),
+                f64::from(narrow.pitch),
+                f64::from(narrow.roll)
+            )
+        );
+        assert_ne!(wide.pitch, 0.1f64);
+    }
+
+    #[test]
     fn euler_angles_converts_with_tuples() {
         // The tuple order is the field order, i.e. the order the rotations compose
         // (heading, pitch, roll), so a tuple is never a way to slip a different
@@ -661,6 +821,18 @@ mod tests {
     }
 
     #[test]
+    fn widening_is_lossless_for_every_shared_type() {
+        // One place to see that the three triples agree on what `From` means:
+        // widening never fails and never changes the value.
+        let v: Vector3<f64> = Vector3::new(0.5f32, -0.25, f32::MAX).into();
+        let e: EulerAngles<f64> = EulerAngles::new(0.5f32, -0.25, f32::MAX).into();
+        let p: GeoPos3<f64, f64> = GeoPos3::new(0.5f32, -0.25, f32::MAX).into();
+        assert_eq!(v.into_tuple(), (0.5f64, -0.25, f64::from(f32::MAX)));
+        assert_eq!(e.into_tuple(), (0.5f64, -0.25, f64::from(f32::MAX)));
+        assert_eq!(p.into_tuple(), (0.5f64, -0.25, f64::from(f32::MAX)));
+    }
+
+    #[test]
     fn geopos3_new_and_default_map_the_components() {
         let p = GeoPos3::new(47.45, -122.31, 12.5);
         assert_eq!(
@@ -668,6 +840,23 @@ mod tests {
             (47.45, -122.31, 12.5)
         );
         assert_eq!(GeoPos3::<f64, f64>::default(), GeoPos3::new(0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn geopos3_widens_f32_to_f64_without_losing_bits() {
+        let narrow = GeoPos3::new(47.45f32, -122.31, f32::MAX);
+        let wide: GeoPos3<f64, f64> = narrow.into();
+        assert_eq!(
+            wide,
+            GeoPos3::new(
+                f64::from(narrow.latitude),
+                f64::from(narrow.longitude),
+                f64::from(narrow.elevation)
+            )
+        );
+        // And the fallible direction takes it back, because widening never
+        // produces something f32 cannot hold.
+        assert_eq!(GeoPos3::<f32, f32>::try_from(wide).unwrap(), narrow);
     }
 
     #[test]
