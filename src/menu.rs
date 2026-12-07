@@ -515,7 +515,9 @@ impl CommandItem {
         }
         Ok(())
     }
-    fn add_to_menu(&self, parent_id: xplm_sys::XPLMMenuID, enclosing_item: *const Item) {
+    // Unlike the other variants, a command item needs no refcon pointing back at
+    // this `Item`: the simulator identifies it by its command ID.
+    fn add_to_menu(&self, parent_id: xplm_sys::XPLMMenuID, _enclosing_item: *const Item) {
         let name_c = CString::new(self.name()).unwrap();
         let index = unsafe {
             let index = xplm_sys::XPLMAppendMenuItemWithCommand(

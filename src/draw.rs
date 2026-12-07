@@ -172,13 +172,13 @@ pub fn bind_texture(texture_number: i32, texture_id: i32) {
 ///
 /// This function should be used instead of glGenTextures.
 ///
-/// Texture IDs are placed in the provided slice. If the slice contains more than i32::max_value()
-/// elements, no more than i32::max_value() texture IDs will be generated.
+/// Texture IDs are placed in the provided slice. If the slice contains more than
+/// `i32::MAX` elements, no more than `i32::MAX` texture IDs will be generated.
 pub fn generate_texture_numbers(numbers: &mut [i32]) {
-    let count = if numbers.len() < (i32::max_value() as usize) {
+    let count = if numbers.len() < (i32::MAX as usize) {
         numbers.len() as i32
     } else {
-        i32::max_value()
+        i32::MAX
     };
     unsafe {
         xplm_sys::XPLMGenerateTextureNumbers(numbers.as_mut_ptr(), count);

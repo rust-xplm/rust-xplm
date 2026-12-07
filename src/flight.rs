@@ -81,7 +81,10 @@
 //! `unsafe`.
 
 use std::ffi::CString;
-use std::os::raw::{c_double, c_float, c_int};
+use std::os::raw::{c_double, c_float};
+// Only the 4.3.0 flight-initialization results arrive as `c_int`.
+#[cfg(feature = "xplm430")]
+use std::os::raw::c_int;
 
 use xplm_sys;
 
