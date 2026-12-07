@@ -69,6 +69,8 @@ pub mod scenery;
 pub mod sound;
 /// X-Plane and XPLM version info
 pub mod versions;
+/// Reading and writing the simulated weather
+pub mod weather;
 /// Relatively low-level windows
 pub mod window;
 

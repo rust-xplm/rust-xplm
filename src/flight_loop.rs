@@ -5,6 +5,16 @@
 //! A FlightLoop object must persist for callbacks to occur. When the FlightLoop is dropped,
 //! its callbacks will stop.
 //!
+//! # Phases
+//!
+//! X-Plane runs a flight loop either before or after the flight model has been
+//! computed for a tick. [`FlightLoop::new`](crate::flight_loop::FlightLoop::new) uses the after phase, and
+//! [`FlightLoop::new_with_phase`](crate::flight_loop::FlightLoop::new_with_phase) chooses. The distinction matters because APIs that
+//! *feed* the simulation ask for the before phase - [`crate::weather`]'s batch
+//! updates and flight initialization both do - so a loop written to satisfy them
+//! must be created in
+//! [`LoopPhase::BeforeFlightModel`](crate::flight_loop::LoopPhase::BeforeFlightModel).
+//!
 //! # Examples
 //!
 //! Closure handler:
@@ -55,19 +65,55 @@ pub struct FlightLoop {
     data: Box<LoopData>,
 }
 
+/// Where in a flight loop tick X-Plane runs a callback.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum LoopPhase {
+    /// Before the flight model is computed for the tick. This is where the SDK
+    /// wants APIs that feed the simulation - [`crate::weather`] batch updates and
+    /// flight initialization both ask for it explicitly.
+    BeforeFlightModel,
+    /// After the flight model has been computed, which is what
+    /// [`FlightLoop::new`] uses.
+    #[default]
+    AfterFlightModel,
+}
+
+impl LoopPhase {
+    fn as_xplm(self) -> xplm_sys::XPLMFlightLoopPhaseType {
+        match self {
+            LoopPhase::BeforeFlightModel => {
+                xplm_sys::xplm_FlightLoop_Phase_BeforeFlightModel
+                    as xplm_sys::XPLMFlightLoopPhaseType
+            }
+            LoopPhase::AfterFlightModel => {
+                xplm_sys::xplm_FlightLoop_Phase_AfterFlightModel
+                    as xplm_sys::XPLMFlightLoopPhaseType
+            }
+        }
+    }
+}
+
 impl FlightLoop {
-    /// Creates a new flight loop
+    /// Creates a new flight loop, running after the flight model.
     ///
     /// Provide the callback to be called
     ///
-    /// The callback will not be called until it is scheduled
+    /// The callback will not be called until it is scheduled. See
+    /// [`FlightLoop::new_with_phase`] to run before the flight model instead.
     pub fn new<C: FlightLoopCallback>(callback: C) -> Self {
+        Self::new_with_phase(LoopPhase::AfterFlightModel, callback)
+    }
+
+    /// Creates a new flight loop that X-Plane runs in the given phase.
+    ///
+    /// The callback will not be called until it is scheduled.
+    pub fn new_with_phase<C: FlightLoopCallback>(phase: LoopPhase, callback: C) -> Self {
         let mut data = Box::new(LoopData::new(callback));
         let data_ptr: *mut LoopData = data.deref_mut();
         // Create a flight loop
         let mut config = xplm_sys::XPLMCreateFlightLoop_t {
             structSize: mem::size_of::<xplm_sys::XPLMCreateFlightLoop_t>() as c_int,
-            phase: xplm_sys::xplm_FlightLoop_Phase_AfterFlightModel as i32,
+            phase: phase.as_xplm(),
             callbackFunc: Some(flight_loop_callback::<C>),
             refcon: data_ptr as *mut c_void,
         };
@@ -275,4 +321,29 @@ fn secs_to_duration(time: f32) -> Duration {
     let seconds = time.trunc() as u64;
     let nanoseconds = (time.fract() * 1e9_f32) as u32;
     Duration::new(seconds, nanoseconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loop_phases_map_to_the_sdk_constants() {
+        // A swapped pair here would put a weather batch or a flight
+        // initialization in the wrong half of the tick, which no type error shows.
+        assert_eq!(
+            LoopPhase::BeforeFlightModel.as_xplm(),
+            xplm_sys::xplm_FlightLoop_Phase_BeforeFlightModel as xplm_sys::XPLMFlightLoopPhaseType
+        );
+        assert_eq!(
+            LoopPhase::AfterFlightModel.as_xplm(),
+            xplm_sys::xplm_FlightLoop_Phase_AfterFlightModel as xplm_sys::XPLMFlightLoopPhaseType
+        );
+        assert_ne!(
+            LoopPhase::BeforeFlightModel.as_xplm(),
+            LoopPhase::AfterFlightModel.as_xplm()
+        );
+        // What `FlightLoop::new` keeps using.
+        assert_eq!(LoopPhase::default(), LoopPhase::AfterFlightModel);
+    }
 }

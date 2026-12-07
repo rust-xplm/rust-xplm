@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+* Added the `weather` module wrapping `XPLMWeather.h`'s enhanced weather system.
+  `weather_at_location` reads the simulated conditions at a point along with a
+  `WeatherDetail` saying whether they rest on an airport-specific METAR or on the
+  simulator's regional estimate - an enum rather than the SDK's bool, because the flag
+  describes what the numbers are built from, not whether they are usable - and
+  `metar_for_airport` returns the last METAR X-Plane downloaded as an `Option`, since
+  the SDK's way of saying "there is no report" is a buffer it never wrote to and an
+  empty string is not an answer a caller can test honestly. Writing goes through a
+  batch: `batch` and `batch_with` (options in a `WeatherUpdateOptions`) open the SDK
+  batch, hand the closure an unconstructible `WeatherUpdate` to write four setters and
+  erasers through, and end the batch before returning - so the SDK's rule that a begin
+  and its end share one callback cannot be broken, and there is no guard left over to
+  retain and carry into a later frame. A batch nested in another joins it instead of
+  sending a second pair, and a panicking closure still ends the batch. `WeatherInfo` mirrors the C struct as `WindLayer` and
+  `CloudLayer` arrays plus the 4.2 temperature levels, tropopause, age, radius and
+  vertical limit. Layer slots are `Option`s: the SDK's markers for an undefined layer
+  - a negative wind speed, zero cloud coverage, a temperature at or below absolute
+  zero - are translated on both sides of the FFI, so an absent layer is `None` rather
+  than a magic number, and a default report leaves the simulator's atmosphere alone
+  instead of asking for 13 levels of 0 degrees Celsius. Every conversion stamps
+  `structSize` from the compiled layout. Reads and
+  `WeatherInfo`'s base fields need no feature; the write path and the 4.2 fields are
+  `xplm420`; `snow_coverage_pct` and the temperature sentinel are `xplm440`
+* `flight_loop` gained `LoopPhase` and `FlightLoop::new_with_phase`, so a callback can
+  run before the flight model instead of only after it. APIs that feed the simulation
+  - the weather batch updates above, and flight initialization - ask for that phase
+* Added the `weather_setter` example plugin, which toggles a custom weather report
+  over an airport from a command, performing the writes in a pre-flight-loop callback
 * Added the `instance` module wrapping `XPLMInstance.h` instanced drawing.
   `Instance` is an RAII handle over a registered object, created from
   `Rc<scenery::Object>` plus an `Rc<InstanceDatarefs>`: it keeps its own references

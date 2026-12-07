@@ -73,3 +73,8 @@ crate-type = ["cdylib"]
 [[example]]
 name = "instance"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "weather_setter"
+crate-type = ["cdylib"]
+required-features = ["xplm420"]
