@@ -69,3 +69,7 @@ crate-type = ["cdylib"]
 [[example]]
 name = "coordinates"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "instance"
+crate-type = ["cdylib"]

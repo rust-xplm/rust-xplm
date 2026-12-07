@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+* Added the `instance` module wrapping `XPLMInstance.h` instanced drawing.
+  `Instance` is an RAII handle over a registered object, created from
+  `Rc<scenery::Object>` plus an `Rc<InstanceDatarefs>`: it keeps its own references
+  to both, and hands them back out (`object()`, `objects()`, `datarefs()`) so more
+  instances can be spawned from an existing one's parts without a second load.
+  `InstanceDatarefs` builds the SDK's dataref list from any iterator of ids and is
+  immutable once built, because that registration order *is* the layout of the
+  float block `set_position` takes; `index_of()` and `block()` exist so callers
+  never hardcode slot numbers or block lengths. `xplm420` adds
+  `set_position_double` and `set_auto_shift`; `xplm440` adds `new_ex` with
+  `InstanceOptions` and `InstanceObject` - several objects drawn as one rigid group
+  in a chosen `CoordinateSpace` - plus `set_coordinate_space`. `CoordinateSpace`
+  defaults to `World` and `InstanceOptions` derives `Default` from it, so
+  `InstanceOptions { objects, datarefs, ..Default::default() }` is the usual way to
+  specify a group
+* Added `geometry::EulerAngles<T>`, the shared heading/pitch/roll triple that
+  X-Plane passes around wherever an object is oriented. Its fields are in the order
+  the rotations actually compose - heading about the frame's up axis, then pitch
+  about the body's lateral axis, then roll about the body's longitudinal axis,
+  positive bringing the right wing down - rather than the order the SDK's structs
+  list them, and the docs carry that composition order because it is not
+  commutative. Like the other shared geometry types it is generic over its
+  component type, so plain floats mean degrees; with `uom_conv`,
+  `EulerAngles<Angle<SI<V>, V>>` converts to and from that plain form, reading and
+  writing degrees rather than the radians `uom` stores internally
+* Added the `instance` example plugin, which registers one library object as two
+  instances sharing a dataref set and animates both without a drawing callback
 * Added the `scenery` module wrapping `XPLMScenery.h` object loading: `Object`
   is an RAII handle over X-Plane's reference-counted `.obj` files, so the
   `XPLMLoadObject`/`XPLMUnloadObject` pairing the SDK demands is automatic.

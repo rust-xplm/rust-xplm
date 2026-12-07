@@ -80,9 +80,10 @@
 //! convert headings at the user's current position, so they match the
 //! simulator's own instruments.
 //!
-//! Note that loading an object does not draw it: instanced drawing lives in the
-//! `instance` module (not yet implemented), and the SDK's deprecated
-//! draw-objects entry point is intentionally not wrapped.
+//! Note that loading an object does not draw it: to place a loaded object, use
+//! [`crate::instance`], which registers it with the simulator and after
+//! which you only move it. The SDK's deprecated draw-objects entry point is
+//! intentionally not wrapped.
 //!
 //! # Paths
 //!
@@ -261,11 +262,22 @@ impl Object {
     /// not wrap yet. The handle stays owned by `self`: never pass it to
     /// anything that would release it, and never use it after `self` is
     /// dropped.
-    // Not public API yet (see the unit 8 design notes): `instance` and
-    // `avionics` are the intended in-crate consumers.
-    #[allow(dead_code)]
+    // Not public API yet (see the unit 8 design notes): `instance` uses it today,
+    // `avionics` is the other intended in-crate consumer.
     pub(crate) fn as_raw(&self) -> xplm_sys::XPLMObjectRef {
         self.handle
+    }
+
+    /// Wraps an already-valid handle without going through the loader, so another
+    /// module's tests can build an `Rc<Object>` without driving the load stubs.
+    /// Makes no SDK call; dropping the result still releases the reference, so the
+    /// handle must be one nothing else will free.
+    #[cfg(test)]
+    pub(crate) fn from_raw_for_test(handle: xplm_sys::XPLMObjectRef, path: &str) -> Self {
+        Object {
+            handle,
+            path: CString::new(path).expect("test path without a NUL byte"),
+        }
     }
 }
 
@@ -420,7 +432,8 @@ unsafe extern "C" fn library_enumerator_trampoline(
 /// coordinates, in the field order of the SDK's `XPLMDrawInfo_t`.
 ///
 /// Positions are meters; `pitch` (positive is up), `heading` (clockwise) and
-/// `roll` are degrees.
+/// `roll` (positive is right wing down) are degrees - the same conventions
+/// [`crate::geometry::EulerAngles`] documents for the shared type.
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
 pub struct DrawInfo {
     pub x: f32,

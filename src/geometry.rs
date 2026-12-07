@@ -5,11 +5,13 @@
 //! Its units are pixels. [More information about X-Plane's coordinate systems is available
 //! here](http://www.xsquawkbox.net/xpsdk/mediawiki/ScreenCoordinates).
 //!
-//! The crate's 3-D APIs use the two types at the bottom of this module:
+//! The crate's 3-D APIs use the types at the bottom of this module:
 //! [`Vector3`](crate::geometry::Vector3) for a position, offset or direction in
-//! whatever local frame an API defines, and
-//! [`GeoPos3`](crate::geometry::GeoPos3) for a latitude/longitude/elevation
-//! triple. [`crate::graphics`] converts between the two.
+//! whatever local frame an API defines,
+//! [`EulerAngles`](crate::geometry::EulerAngles) for a heading/pitch/roll
+//! orientation, and [`GeoPos3`](crate::geometry::GeoPos3) for a
+//! latitude/longitude/elevation triple. [`crate::graphics`] converts between a
+//! local `Vector3` and a geographic `GeoPos3`.
 //!
 
 /// A 2-dimensional rectangle
@@ -226,6 +228,98 @@ impl TryFrom<Vector3<f64>> for Vector3<f32> {
     }
 }
 
+/// Three rotations: heading (yaw), pitch and roll, in the order X-Plane applies
+/// them.
+///
+/// X-Plane reports an object's orientation as exactly this triple everywhere one
+/// is placed (`XPLMDrawInfo_t`, `XPLMInstanceObject_t`), so the crate carries it
+/// as a single value rather than three fields that always travel together.
+///
+/// # Composition
+///
+/// The fields are listed in the order the rotations are applied, which is the
+/// aerospace convention X-Plane uses:
+///
+/// 1. turn to the desired **heading**, about the frame's up axis;
+/// 2. then **pitch** up or down, about the body's lateral axis, i.e. the lateral
+///    axis as it already points after that turn;
+/// 3. last **roll**, about the body's longitudinal axis.
+///
+/// Composition is not commutative, so this is the part to get right when turning
+/// the triple into a quaternion or matrix: the same three numbers applied in
+/// another order describe a different attitude.
+///
+/// The heading axis is called "up" without qualification because which axis that
+/// names depends on the frame the orientation belongs to. In the local
+/// OpenGL/tangent-plane coordinates this crate's poses use, it is the tangent
+/// plane's own up axis, at an origin that moves as the aircraft flies; in the
+/// geographic ("true") coordinates [`crate::graphics::local_to_world`] converts to
+/// and from, it is the zenith at the aircraft's position. Those are not quite the
+/// same direction, so a heading is only meaningful together with its frame.
+///
+/// Note that this is *not* the order the SDK's structs list the components in
+/// (`pitch, heading, roll`): that listing says nothing about application order,
+/// and those headers comment only on each field's units and sign. Fields here are
+/// named, so a conversion from a C pose assigns by name - what must never happen
+/// is reading a C triple into these fields positionally.
+///
+/// As with [`GeoPos3`], the component type `T` decides what the units are: plain
+/// floats mean **degrees**, which is what every X-Plane API uses.
+///
+/// The component types can also carry the units in the type system. With the
+/// `uom_conv` feature enabled, `EulerAngles<Angle<SI<f64>, f64>>` (quantities from
+/// the `uom` crate) is an orientation whose components are angles, and both
+/// directions convert automatically; the plain form is always **degrees**, never
+/// radians. Note that `uom` keeps an angle in its base unit internally, so
+/// converting degrees out again is a round trip through radians and need not give
+/// the bit-identical number that went in. The signatures, simplified:
+///
+/// ```ignore
+/// impl<V> From<EulerAngles<V>> for EulerAngles<Angle<SI<V>, V>> { ... }
+/// impl<V> From<EulerAngles<Angle<SI<V>, V>>> for EulerAngles<V> { ... }
+/// ```
+///
+/// The signs are X-Plane's: `heading` increasing is clockwise, `pitch` positive is
+/// nose up, `roll` positive is right wing down. The first two are stated by
+/// `XPLMDrawInfo_t` and `XPLMInstanceObject_t`; those headers say nothing about the
+/// sign of `roll`, so that one is documented from the simulator's behavior.
+#[derive(Debug, Copy, Clone, Default, PartialEq)]
+pub struct EulerAngles<T> {
+    /// Rotation about the frame's up axis (yaw); degrees when `T` is a plain float,
+    /// increasing clockwise. Applied first
+    pub heading: T,
+    /// Rotation about the body's lateral axis; degrees when `T` is a plain float,
+    /// positive is nose up. Applied second, through the heading
+    pub pitch: T,
+    /// Rotation about the body's longitudinal axis; degrees when `T` is a plain
+    /// float, positive is right wing down. Applied last
+    pub roll: T,
+}
+
+impl<T> EulerAngles<T> {
+    /// Creates an `EulerAngles` from its heading, pitch and roll components, in
+    /// that order - the order they are applied in
+    pub fn new(heading: T, pitch: T, roll: T) -> Self {
+        EulerAngles {
+            heading,
+            pitch,
+            roll,
+        }
+    }
+
+    /// Consumes this triple and returns its (heading, pitch, roll) components
+    pub fn into_tuple(self) -> (T, T, T) {
+        (self.heading, self.pitch, self.roll)
+    }
+}
+
+impl<T> From<(T, T, T)> for EulerAngles<T> {
+    /// Converts a (heading, pitch, roll) triple into rotations
+    fn from((heading, pitch, roll): (T, T, T)) -> Self {
+        EulerAngles::new(heading, pitch, roll)
+    }
+}
+
 /// A geographic position on Earth: latitude, longitude and elevation.
 ///
 /// This packages the latitude-longitude-elevation triple that recurs through
@@ -388,6 +482,42 @@ where
     }
 }
 
+/// Interprets a plain `EulerAngles`' degrees as `uom` angle quantities. Requires
+/// `uom_conv`.
+#[cfg(feature = "uom_conv")]
+impl<V> From<EulerAngles<V>> for EulerAngles<Angle<SI<V>, V>>
+where
+    V: num::Num + uom::Conversion<V, T = V>,
+    SI<V>: Units<V>,
+    degree: uom::Conversion<V, T = V>,
+{
+    fn from(value: EulerAngles<V>) -> Self {
+        Self {
+            heading: Angle::new::<degree>(value.heading),
+            pitch: Angle::new::<degree>(value.pitch),
+            roll: Angle::new::<degree>(value.roll),
+        }
+    }
+}
+
+/// Reduces a `uom`-typed `EulerAngles` back to raw degrees, which is what every
+/// X-Plane pose wants. Requires `uom_conv`.
+#[cfg(feature = "uom_conv")]
+impl<V> From<EulerAngles<Angle<SI<V>, V>>> for EulerAngles<V>
+where
+    V: num::Num + uom::Conversion<V, T = V>,
+    SI<V>: Units<V>,
+    degree: uom::Conversion<V, T = V>,
+{
+    fn from(value: EulerAngles<Angle<SI<V>, V>>) -> Self {
+        Self {
+            heading: value.heading.get::<degree>(),
+            pitch: value.pitch.get::<degree>(),
+            roll: value.roll.get::<degree>(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,7 +620,31 @@ mod tests {
     }
 
     #[test]
-    fn both_types_accept_any_component_type() {
+    fn euler_angles_new_and_default_map_the_components() {
+        // A distinct value per axis, given in composition order: heading 270°,
+        // pitch +2.5°, roll -0.5°.
+        let e = EulerAngles::new(270.0f32, 2.5, -0.5);
+        assert_eq!((e.heading, e.pitch, e.roll), (270.0, 2.5, -0.5));
+        assert_eq!(
+            EulerAngles::<f64>::default(),
+            EulerAngles::new(0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn euler_angles_converts_with_tuples() {
+        // The tuple order is the field order, i.e. the order the rotations compose
+        // (heading, pitch, roll), so a tuple is never a way to slip a different
+        // composition in behind the type's back.
+        assert_eq!(
+            EulerAngles::from((90.0f32, -1.5, 3.25)),
+            EulerAngles::new(90.0, -1.5, 3.25)
+        );
+        assert_eq!(EulerAngles::new(1i16, 2, 3).into_tuple(), (1i16, 2, 3));
+    }
+
+    #[test]
+    fn all_shared_types_accept_any_component_type() {
         let v = Vector3::new(Opaque("x"), Opaque("y"), Opaque("z"));
         let (x, _, _) = v.into_tuple();
         assert_eq!(x.0, "x");
@@ -498,6 +652,12 @@ mod tests {
         let p = GeoPos3::from((Opaque("lat"), Opaque("lon"), Opaque("elev")));
         let (_, _, elevation) = p.into_tuple();
         assert_eq!(elevation.0, "elev");
+
+        let e = EulerAngles::from((Opaque("heading"), Opaque("pitch"), Opaque("roll")));
+        assert_eq!(
+            (e.heading.0, e.pitch.0, e.roll.0),
+            ("heading", "pitch", "roll")
+        );
     }
 
     #[test]
@@ -592,7 +752,10 @@ mod tests {
     #[cfg(feature = "uom_conv")]
     mod uom_conversions {
         use super::*;
-        use uom::si::{angle::radian, length::foot};
+        use uom::si::{
+            angle::{gon, radian},
+            length::foot,
+        };
 
         type Typed64 = GeoPos3<Angle<SI<f64>, f64>, Length<SI<f64>, f64>>;
 
@@ -647,6 +810,49 @@ mod tests {
         }
 
         #[test]
+        fn euler_angles_are_read_out_as_degrees() {
+            // Quantities in, plain degrees out - the direction a pose needs. Each
+            // component arrives in a *different* unit, so this pins both things a
+            // type error cannot report: that degrees are what comes out (not the
+            // radians uom keeps internally), and that a component stays in its own
+            // field, where all three fields have the same type.
+            let typed = EulerAngles {
+                heading: Angle::new::<degree>(90.0_f64),
+                pitch: Angle::new::<radian>(std::f64::consts::FRAC_PI_4),
+                roll: Angle::new::<gon>(50.0_f64),
+            };
+
+            let plain = EulerAngles::<f64>::from(typed);
+            assert_close(plain.heading, 90.0);
+            assert_close(plain.pitch, 45.0);
+            assert_close(plain.roll, 45.0);
+        }
+
+        #[test]
+        fn plain_euler_angles_become_angle_quantities() {
+            let typed: EulerAngles<Angle<SI<f64>, f64>> =
+                EulerAngles::new(90.0_f64, -1.5, 45.0).into();
+
+            assert_close(typed.heading.get::<radian>(), std::f64::consts::FRAC_PI_2);
+            assert_close(typed.pitch.get::<degree>(), -1.5);
+            // And they really are quantities: another unit converts the number
+            // (400 gon per turn, so 45° is 50 gon).
+            assert_close(typed.roll.get::<gon>(), 50.0);
+        }
+
+        #[test]
+        fn euler_angles_round_trip_preserves_the_values() {
+            let plain = EulerAngles::new(137.5_f64, -12.25, 45.0);
+            let typed: EulerAngles<Angle<SI<f64>, f64>> = plain.into();
+            let back = EulerAngles::<f64>::from(typed);
+
+            // Approximate by necessity, for the reason `assert_close` documents.
+            assert_close(back.heading, plain.heading);
+            assert_close(back.pitch, plain.pitch);
+            assert_close(back.roll, plain.roll);
+        }
+
+        #[test]
         fn the_impls_also_cover_f32_components() {
             let plain = GeoPos3::new(12.5_f32, -30.25, 100.0);
             let typed: GeoPos3<Angle<SI<f32>, f32>, Length<SI<f32>, f32>> = plain.into();
@@ -656,6 +862,17 @@ mod tests {
             assert_close_f32(back.latitude, plain.latitude);
             assert_close_f32(back.longitude, plain.longitude);
             assert_eq!(back.elevation, plain.elevation);
+        }
+
+        #[test]
+        fn the_euler_angle_impls_also_cover_f32_components() {
+            let plain = EulerAngles::new(12.5_f32, -30.25, 180.0);
+            let typed: EulerAngles<Angle<SI<f32>, f32>> = plain.into();
+            let back = EulerAngles::<f32>::from(typed);
+
+            assert_close_f32(back.heading, plain.heading);
+            assert_close_f32(back.pitch, plain.pitch);
+            assert_close_f32(back.roll, plain.roll);
         }
     }
 }

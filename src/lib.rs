@@ -57,6 +57,8 @@ pub mod flight_loop;
 pub mod geometry;
 /// Simple drawing routines and coordinate conversion from XPLMGraphics.h
 pub mod graphics;
+/// Instanced drawing of scenery objects
+pub mod instance;
 /// User interface menus
 pub mod menu;
 /// Plugin creation and management
