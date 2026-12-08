@@ -38,6 +38,8 @@ mod internal;
 #[cfg(test)]
 pub mod test_stubs;
 
+/// Cockpit devices: X-Plane's own avionics, and devices you create
+pub mod avionics;
 /// Commands
 pub mod command;
 /// Datarefs

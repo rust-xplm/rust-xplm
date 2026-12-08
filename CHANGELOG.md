@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+* Added the `avionics` module wrapping `XPLMDisplay.h`'s cockpit devices, starting
+  with the handles that drive a built-in device. A handle is
+  `Avionics<Ownership, Content>`: the first marker says who owns the device -
+  `SimOwned` registered nothing and releasing it calls nothing, `SimCustomized`
+  releases the callbacks it registered, `Created` destroys the device - and the
+  second says how its screen is drawn. Both are sealed, so a plugin cannot add a
+  fourth provenance and with it a fourth drop behaviour, and the SDK's rule that
+  `XPLMDestroyAvionics` is for created devices only stops being advice: there is no
+  path from a built-in handle to it, and a created handle cannot be left
+  undestroyed. Combinations the SDK forbids are not types at all, so
+  `Avionics<SimOwned, OpenGl>` does not compile. `for_device` takes a `DeviceId` and
+  registers nothing, `device()` says which device a handle is for, and the shared
+  surface covers `is_bound`, the brightness rheostat, `bus_volts_ratio` as an
+  `Option<f32>` (X-Plane's `-1` means "not bound to this aircraft", not a voltage),
+  `cursor_position` as an `Option<Point<i32>>`, popup visibility, pop-out, keyboard
+  focus - with `release_keyboard_focus()` a free function, because releasing focus is
+  not a property of any one device - and both popup geometry pairs. Customization and
+  created devices follow, each with the delegate its content type requires.
 * Every RAII handle now records the thread it was created on and, in debug builds,
   panics if it is released on a different one - naming the handle and the SDK call it
   was about to make (`window::Window (XPLMDestroyWindow)`, and likewise for
