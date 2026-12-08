@@ -80,6 +80,15 @@
 //! the combinations the SDK allows can be written at all - see
 //! [`Avionics`](crate::avionics::Avionics) on which methods each combination has.
 //!
+//! # Drawing around a built-in device
+//!
+//! [`Avionics::customize_gl`](crate::avionics::Avionics::customize_gl) registers
+//! [`BuiltinDraw`](crate::avionics::BuiltinDraw) hooks for one of X-Plane's own
+//! devices: a hook before X-Plane draws, which becomes the device's background and
+//! decides whether X-Plane draws at all, and one after, which draws on top of it. The
+//! handle it returns is `Avionics<SimCustomized, OpenGl>`, it can do everything a
+//! borrowed handle can, and releasing it unregisters exactly those callbacks.
+//!
 //! # Call-site and threading
 //!
 //! Every call here is main-thread-only and meant to be made from a callback: the
@@ -97,7 +106,8 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::os::raw::c_int;
+use std::mem;
+use std::os::raw::{c_int, c_void};
 
 use crate::geometry::{Point, Rect};
 use crate::internal::SameThread;
@@ -162,8 +172,67 @@ pub enum DeviceId {
 }
 
 impl DeviceId {
+    /// Every built-in device X-Plane enumerates, in the order this enumeration
+    /// declares them.
+    ///
+    /// The complete list of what a handle can be for, which the numbering alone does not
+    /// tell you: the SDK's ids are not contiguous, so the values cannot simply be
+    /// iterated. Being listed here says only that X-Plane knows the device - whether the
+    /// loaded aircraft uses it is what [`Avionics::is_bound`] reports.
+    ///
+    /// ```no_run
+    /// use xplm::avionics::{Avionics, DeviceId};
+    ///
+    /// // Hides every popup on a device the loaded aircraft actually has, without a
+    /// // hard-coded device list that would go stale the next time X-Plane adds one.
+    /// for device in DeviceId::ALL {
+    ///     if let Ok(avionics) = Avionics::for_device(*device) {
+    ///         if avionics.is_bound() {
+    ///             avionics.set_popup_visible(false);
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    // A slice rather than an array, so that a device added behind a feature gate later
+    // cannot make a fixed length wrong.
+    pub const ALL: &[DeviceId] = &[
+        DeviceId::Gns430_1,
+        DeviceId::Gns430_2,
+        DeviceId::Gns530_1,
+        DeviceId::Gns530_2,
+        DeviceId::Cdu739_1,
+        DeviceId::Cdu739_2,
+        DeviceId::G1000Pfd1,
+        DeviceId::G1000Mfd,
+        DeviceId::G1000Pfd2,
+        DeviceId::Cdu815_1,
+        DeviceId::Cdu815_2,
+        DeviceId::PrimusPfd1,
+        DeviceId::PrimusPfd2,
+        DeviceId::PrimusMfd1,
+        DeviceId::PrimusMfd2,
+        DeviceId::PrimusMfd3,
+        DeviceId::PrimusRmu1,
+        DeviceId::PrimusRmu2,
+        DeviceId::Mcdu1,
+        DeviceId::Mcdu2,
+    ];
+
     fn as_xplm(self) -> xplm_sys::XPLMDeviceID {
         self as xplm_sys::XPLMDeviceID
+    }
+
+    /// The device an SDK `XPLMDeviceID` names, or `None` for a value outside this
+    /// enumeration.
+    ///
+    /// Callbacks are handed the device as a plain `int`, and the numbering is not
+    /// contiguous (X-Plane's `xplm_device_MCDU_3` is 24, not 20), so a value that looks
+    /// in range can still name nothing and cannot become a [`DeviceId`].
+    fn from_xplm(value: xplm_sys::XPLMDeviceID) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|device| device.as_xplm() == value)
     }
 }
 
@@ -174,12 +243,14 @@ impl DeviceId {
 /// implementations, which is what makes the release behaviour below exhaustive
 /// rather than one branch among unlimited possibilities.
 pub trait Ownership: private::Sealed {
-    /// The SDK call this provenance makes when a handle is released, or `None` if
-    /// releasing it calls nothing.
+    /// How this provenance's release reads to whoever has to debug it - the handle and
+    /// the SDK call it makes, as in `"avionics::Avionics (XPLMDestroyAvionics)"` - or
+    /// `None` if releasing it calls nothing.
     ///
-    /// `Drop` uses it to name the call in the same-thread assertion: a handle whose
-    /// release calls nothing has no threading rule to break, so asserting on it
-    /// would be a false positive. Not part of the public API.
+    /// `Drop` hands it to the same-thread assertion, so a panic names both the handle
+    /// and the call it was about to make. A release that calls nothing has no threading
+    /// rule to break, and asserting on it would be a false positive. Not part of the
+    /// public API.
     #[doc(hidden)]
     const RELEASE_CALL: Option<&'static str>;
 
@@ -240,7 +311,8 @@ pub enum SimCustomized {}
 impl private::Sealed for SimCustomized {}
 impl Ownership for SimCustomized {
     #[doc(hidden)]
-    const RELEASE_CALL: Option<&'static str> = Some("XPLMUnregisterAvionicsCallbacks");
+    const RELEASE_CALL: Option<&'static str> =
+        Some("avionics::Avionics (XPLMUnregisterAvionicsCallbacks)");
 
     #[doc(hidden)]
     unsafe fn release(handle: xplm_sys::XPLMAvionicsID) {
@@ -261,7 +333,7 @@ pub enum Created {}
 impl private::Sealed for Created {}
 impl Ownership for Created {
     #[doc(hidden)]
-    const RELEASE_CALL: Option<&'static str> = Some("XPLMDestroyAvionics");
+    const RELEASE_CALL: Option<&'static str> = Some("avionics::Avionics (XPLMDestroyAvionics)");
 
     #[doc(hidden)]
     unsafe fn release(handle: xplm_sys::XPLMAvionicsID) {
@@ -307,10 +379,17 @@ impl ContentOf<SimOwned> for SimContent {
 }
 
 /// A screen this plugin draws with OpenGL/`XPLMGraphics` calls.
+///
+/// This is what [`Avionics::customize_gl`] makes a built-in device's screen: X-Plane
+/// still renders the device, and our hooks paint beneath or above that. The delegate
+/// such a handle needs is [`BuiltinDraw`].
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum OpenGl {}
 
 impl private::Sealed for OpenGl {}
+impl ContentOf<SimCustomized> for OpenGl {
+    type Delegate = dyn BuiltinDraw;
+}
 
 /// Content whose screen is drawn by this plugin, so asking X-Plane to re-render it
 /// means something: [`OpenGl`] always, and the panel-graphics content type once the
@@ -328,14 +407,88 @@ impl PluginDrawn for OpenGl {}
 /// callbacks exist is decided by the content marker, so that a browser delegate
 /// cannot express a screen-draw callback and an OpenGL delegate cannot express a
 /// URL one.
+///
+/// Blanket-implemented for every `'static` type, so writing this impl is never part of
+/// authoring a delegate - implement the capability trait your hooks live in, e.g.
+/// [`BuiltinDraw`], and this comes with it. All it says about your type is that the
+/// handle can own it, which is why a delegate cannot borrow: X-Plane may call back at
+/// any frame until the handle is released.
 pub trait AvionicsDelegate: 'static {}
+
+impl<T: 'static> AvionicsDelegate for T {}
 
 /// The delegate of a handle that receives no callbacks at all, i.e.
 /// [`Avionics::for_device`].
 #[derive(Debug, Copy, Clone, Default)]
 pub struct NoDelegate;
 
-impl AvionicsDelegate for NoDelegate {}
+/// The two passes in which a plugin may draw around a *built-in* device's rendering,
+/// as registered by [`Avionics::customize_gl`].
+///
+/// Both hooks run with the device's drawing context current and in the device's 2-D
+/// drawing coordinates, so the whole screen is yours to paint. The rest of that
+/// context's state is whatever X-Plane left it as - the SDK says so explicitly - so
+/// set up what you rely on rather than assuming a clean slate.
+///
+/// A plugin that only wants to *drive* a built-in device - its popup's visibility,
+/// geometry, brightness - should use [`Avionics::for_device`] and implement nothing:
+/// customizing a device takes the one-per-plugin registration whether or not any hook
+/// is asked for.
+pub trait BuiltinDraw: AvionicsDelegate {
+    /// Called where X-Plane would draw the device, instead of it.
+    ///
+    /// The answer decides what happens next: [`BeforeDraw::LetXPlaneDraw`] makes this
+    /// drawing the background and X-Plane renders the device on top of it, while
+    /// [`BeforeDraw::Suppress`] leaves this drawing as the whole screen for this frame.
+    fn before_draw(&mut self, _device: DeviceId) -> BeforeDraw {
+        BeforeDraw::default()
+    }
+
+    /// Called after X-Plane has drawn the device, to draw on top of it.
+    ///
+    /// The SDK's callback returns an `int` in this pass too, but the header documents
+    /// that value as ignored, so this returns nothing rather than implying a choice
+    /// X-Plane does not read.
+    fn after_draw(&mut self, _device: DeviceId) {}
+}
+
+/// What a [`BuiltinDraw::before_draw`] hook tells X-Plane to do about its own rendering
+/// of the device.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum BeforeDraw {
+    /// X-Plane draws the device after us, on top of what we drew. The default, and the
+    /// answer that keeps a device recognizable if our drawing goes wrong.
+    #[default]
+    LetXPlaneDraw,
+    /// X-Plane draws nothing for this device this frame, so our drawing is the screen.
+    Suppress,
+}
+
+impl BeforeDraw {
+    /// The SDK's answer: the before-draw callback returns true to let X-Plane draw and
+    /// false to suppress it.
+    fn as_xplm(self) -> c_int {
+        match self {
+            BeforeDraw::LetXPlaneDraw => 1,
+            BeforeDraw::Suppress => 0,
+        }
+    }
+}
+
+/// Which built-in device to customize, and which of X-Plane's two draw passes to join.
+///
+/// Input needs no flag here: which input callbacks a registration installs follows from
+/// what the delegate can do, and a `BuiltinDraw` delegate does nothing but draw.
+#[derive(Debug, Copy, Clone)]
+pub struct CustomizeOptions {
+    /// The built-in device whose drawing we join.
+    pub device: DeviceId,
+    /// Receive [`BuiltinDraw::before_draw`], drawing where X-Plane would draw the
+    /// device.
+    pub draw_before: bool,
+    /// Receive [`BuiltinDraw::after_draw`], drawing on top of X-Plane's rendering.
+    pub draw_after: bool,
+}
 
 /// What can go wrong getting a handle.
 #[derive(thiserror::Error, Debug)]
@@ -346,6 +499,16 @@ pub enum Error {
     /// already customized by this plugin.
     #[error("X-Plane refused the device")]
     CreateFailed,
+    /// X-Plane refused to register callbacks for that built-in device, because this
+    /// plugin already customizes it: `XPLMRegisterAvionicsCallbacksEx` allows one
+    /// registration per plugin per device.
+    ///
+    /// That call also returns NULL when the registration struct's size is not what the
+    /// host expects. This crate always sends the size of the struct it was compiled
+    /// against, so that cause means a plugin built for a newer SDK than the X-Plane it
+    /// is running in - not a problem with the call.
+    #[error("device {0:?} is already customized by this plugin")]
+    AlreadyCustomized(DeviceId),
 }
 
 /// A cockpit device: one of X-Plane's built-ins, or one you created.
@@ -391,10 +554,13 @@ pub enum Error {
 pub struct Avionics<O: Ownership, C: ContentOf<O>> {
     /// Never null: the constructors reject a null handle.
     handle: xplm_sys::XPLMAvionicsID,
-    /// Handed to X-Plane as a raw `refcon`, hence boxed: the allocation's address
-    /// stays put while the `Avionics` value itself is moved. Only storage so far -
-    /// the callbacks that read it arrive with the customization and creation
-    /// constructors, and until then keeping the delegate alive *is* its job.
+    /// The delegate, boxed because its address is what X-Plane's callbacks receive as a
+    /// `refcon`: that allocation stays put while the `Avionics` value itself is moved.
+    ///
+    /// Underscored because no Rust code reads it - the callbacks reach the delegate
+    /// through the pointer a constructor recorded, so this field's job is ownership, plus
+    /// outliving the unregistration in `Drop` (fields drop after the `Drop` body, which
+    /// is what keeps the `refcon` valid until X-Plane has the callbacks back).
     _delegate: Box<C::Delegate>,
     /// The built-in device this handle is for. Only the two simulator provenances
     /// can exist today; a created device is named by the id string it was given
@@ -645,6 +811,192 @@ impl Avionics<SimOwned, SimContent> {
     }
 }
 
+impl Avionics<SimCustomized, OpenGl> {
+    /// Customizes how one of X-Plane's built-in devices is drawn, without taking it
+    /// over.
+    ///
+    /// The handle this returns drives the device's popup exactly as a borrowed one
+    /// does, and in addition its [`BuiltinDraw`] hooks run while X-Plane renders the
+    /// device: [`BuiltinDraw::before_draw`] in the pass where X-Plane would draw it,
+    /// [`BuiltinDraw::after_draw`] once X-Plane has. It is still X-Plane's device and
+    /// X-Plane's rendering, which is why releasing this handle calls
+    /// `XPLMUnregisterAvionicsCallbacks` and nothing else - the device, and every other
+    /// handle for it, are left exactly as they were.
+    ///
+    /// Each plugin customizes a device once and gets its own handle; other plugins may
+    /// customize the same device and X-Plane calls each plugin's hooks. A
+    /// [`Avionics::for_device`] handle for the same device stays valid, and so does
+    /// this one if that is dropped first.
+    ///
+    /// Ask for at least one pass: a customization with neither flag set registers no
+    /// callback at all, which is what [`Avionics::for_device`] is for.
+    ///
+    /// ```no_run
+    /// use xplm::avionics::{
+    ///     Avionics, AvionicsDelegate, BuiltinDraw, CustomizeOptions, DeviceId,
+    /// };
+    ///
+    /// /// Draws a highlight over what X-Plane put on the pilot's MCDU.
+    /// #[derive(Default)]
+    /// struct Highlight;
+    ///
+    /// impl BuiltinDraw for Highlight {
+    ///     fn after_draw(&mut self, _device: DeviceId) {
+    ///         // 2-D drawing in device coordinates, on top of X-Plane's rendering.
+    ///     }
+    /// }
+    ///
+    /// let mcdu = Avionics::customize_gl(
+    ///     &CustomizeOptions {
+    ///         device: DeviceId::Mcdu1,
+    ///         draw_before: false,
+    ///         draw_after: true,
+    ///     },
+    ///     Highlight,
+    /// )?;
+    /// mcdu.set_popup_visible(true);
+    /// # Ok::<(), xplm::avionics::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AlreadyCustomized`] if this plugin already has a customization for that
+    /// device, since X-Plane allows one per plugin: draw both passes from the one
+    /// delegate, or release the existing handle first.
+    ///
+    /// ```compile_fail
+    /// // The delegate has to implement the hooks this constructor registers, so a type
+    /// // that could never be called back is refused at the call, not at the first frame.
+    /// struct NotADelegate;
+    ///
+    /// let _ = xplm::avionics::Avionics::customize_gl(
+    ///     &xplm::avionics::CustomizeOptions {
+    ///         device: xplm::avionics::DeviceId::Mcdu1,
+    ///         draw_before: true,
+    ///         draw_after: false,
+    ///     },
+    ///     NotADelegate,
+    /// );
+    /// ```
+    pub fn customize_gl<D: BuiltinDraw>(
+        options: &CustomizeOptions,
+        delegate: D,
+    ) -> Result<Self, Error> {
+        let mut boxed = Box::new(delegate);
+        // The `refcon` outlives this call and must survive the handle being moved, so it
+        // names the delegate's own allocation, whose address the box keeps fixed, rather
+        // than anything inside `Avionics`. Coercing the box to `Box<dyn BuiltinDraw>`
+        // widens its pointer with a vtable; it does not move the delegate, so the address
+        // taken here is the one the callbacks get.
+        let delegate_ptr: *mut D = &mut *boxed;
+        let delegate: Box<dyn BuiltinDraw> = boxed;
+        let refcon = delegate_ptr.cast::<c_void>();
+
+        let mut params = customize_params::<D>(options, refcon);
+        let handle = unsafe { xplm_sys::XPLMRegisterAvionicsCallbacksEx(&mut params) };
+        if handle.is_null() {
+            // X-Plane took no callback, and the delegate is dropped here, so nothing is
+            // left registered against memory that is about to go away.
+            return Err(Error::AlreadyCustomized(options.device));
+        }
+
+        Ok(Avionics {
+            handle,
+            _delegate: delegate,
+            device: options.device,
+            created_on: SameThread::capture(),
+            _content: PhantomData,
+        })
+    }
+}
+
+/// The SDK's before/after avionics draw callback, i.e. what one of its registration
+/// slots holds. Named so a `let` can bind the trampoline as a function *pointer*: an
+/// `Option` of it is the slot's type, and `then_some` would otherwise take the function
+/// item, which no coercion path reaches from a generic argument.
+type BuiltinDrawHook = unsafe extern "C" fn(xplm_sys::XPLMDeviceID, c_int, *mut c_void) -> c_int;
+
+/// Fills the SDK's registration struct for one customization of a built-in device.
+///
+/// Generic in the delegate type instead of taking function pointers as arguments,
+/// because that is the only way to hand X-Plane a callback that can still find the
+/// delegate: see [`builtin_draw_hook`]. Split out from [`Avionics::customize_gl`] so
+/// the callback slots are testable without a simulator.
+fn customize_params<D: BuiltinDraw>(
+    options: &CustomizeOptions,
+    refcon: *mut c_void,
+) -> xplm_sys::XPLMCustomizeAvionics_t {
+    // One trampoline for both slots - the callback is told which pass it is in. A slot
+    // is filled only for a pass the caller asked for, because a non-null slot is a
+    // promise that X-Plane may call it on every frame.
+    let draw_hook: BuiltinDrawHook = builtin_draw_hook::<D>;
+    xplm_sys::XPLMCustomizeAvionics_t {
+        structSize: mem::size_of::<xplm_sys::XPLMCustomizeAvionics_t>() as c_int,
+        deviceId: options.device.as_xplm(),
+        drawCallbackBefore: options.draw_before.then_some(draw_hook),
+        drawCallbackAfter: options.draw_after.then_some(draw_hook),
+        // Which input callbacks to install follows from what the delegate can do, and a
+        // `BuiltinDraw` delegate does nothing but draw. A null slot is X-Plane's "do
+        // nothing here", which is exactly the default behaviour of these hooks.
+        bezelClickCallback: None,
+        bezelRightClickCallback: None,
+        bezelScrollCallback: None,
+        bezelCursorCallback: None,
+        screenTouchCallback: None,
+        screenRightTouchCallback: None,
+        screenScrollCallback: None,
+        screenCursorCallback: None,
+        keyboardCallback: None,
+        refcon,
+        // The OpenGL bridge, i.e. the API the drawing in these hooks goes through:
+        // `customize_gl` is the OpenGL customizer.
+        #[cfg(feature = "xplm440")]
+        contentType: xplm_sys::xplm_WindowContentTypeOpenGL as _,
+    }
+}
+
+/// The before/after draw callback of a customized built-in device.
+///
+/// One function for both slots, since X-Plane says which pass it is calling for. It is
+/// instantiated once per delegate type, and that is what makes `refcon` usable as a
+/// plain `*mut D`: a `dyn` pointer's vtable has nowhere to go through C, but the type
+/// is baked into the function pointer X-Plane was given.
+///
+/// # Safety
+///
+/// Called only by X-Plane, on the main thread, with the device id and `refcon` this
+/// module registered.
+unsafe extern "C" fn builtin_draw_hook<D: BuiltinDraw>(
+    device: xplm_sys::XPLMDeviceID,
+    is_before: c_int,
+    refcon: *mut c_void,
+) -> c_int {
+    let Some(device) = DeviceId::from_xplm(device) else {
+        // A device we could not have registered for: there is no `DeviceId` to hand on
+        // and no delegate of ours this could mean anything to. Say so, and let X-Plane
+        // draw, because that is the one answer here that cannot make the screen wrong.
+        crate::debugln!("[avionics] draw callback for unrecognized device id {device}");
+        return BeforeDraw::LetXPlaneDraw.as_xplm();
+    };
+    if refcon.is_null() {
+        // Every registration this module makes names a live box, so a null here is a bug
+        // in this crate rather than something a plugin can cause. Report it instead of
+        // dereferencing it.
+        crate::debugln!("[avionics] draw callback arrived with a null refcon");
+        return BeforeDraw::LetXPlaneDraw.as_xplm();
+    }
+
+    let delegate = &mut *(refcon.cast::<D>());
+    if is_before != 0 {
+        delegate.before_draw(device).as_xplm()
+    } else {
+        delegate.after_draw(device);
+        // X-Plane ignores the value in this pass; report the harmless one anyway, so the
+        // return means something if the contract ever changes.
+        BeforeDraw::LetXPlaneDraw.as_xplm()
+    }
+}
+
 /// Takes keyboard focus away from whichever cockpit device has it, so keystrokes go
 /// to X-Plane again.
 ///
@@ -661,6 +1013,9 @@ impl<O: Ownership, C: ContentOf<O>> Drop for Avionics<O, C> {
         // Which release runs is decided by the marker, not by a field: `SimOwned`
         // calls nothing, `SimCustomized` unregisters, `Created` destroys. Because
         // `Ownership` is sealed, that is the complete list.
+        // This body runs before the delegate fields are dropped, so the delegate a
+        // `refcon` points at is still alive as X-Plane takes its callbacks back - the
+        // one ordering guarantee `Drop` can make here, and the one that matters.
         if let Some(call) = O::RELEASE_CALL {
             self.created_on.assert_same(call);
         }
@@ -672,6 +1027,7 @@ impl<O: Ownership, C: ContentOf<O>> fmt::Debug for Avionics<O, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Avionics")
             .field("provenance", &std::any::type_name::<O>())
+            .field("content", &std::any::type_name::<C>())
             .field("device", &self.device)
             .field("handle", &self.handle)
             .finish()

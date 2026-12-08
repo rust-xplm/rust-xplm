@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+* Extended the `avionics` module with customization of a built-in device's drawing.
+  `Avionics::customize_gl` takes a `CustomizeOptions` - which device, and whether to
+  draw before X-Plane, after it, or both - and a delegate implementing `BuiltinDraw`,
+  and returns `Avionics<SimCustomized, OpenGl>`: the same handle for the same device a
+  borrowed one is, plus live draw hooks. `before_draw` answers with a `BeforeDraw`, so
+  "draw underneath X-Plane and let it render on top", "draw on top", and "X-Plane
+  draws nothing this frame" are named choices rather than a `false` whose polarity has
+  to be looked up; `after_draw` returns nothing, because the SDK documents that pass's
+  return value as ignored. Releasing the handle unregisters those callbacks and nothing
+  else - the device stays X-Plane's, and a second customization of the same device is
+  `Error::AlreadyCustomized`. Which callback slots are filled follows from the options
+  and from what the delegate can do, so a handle whose delegate only draws has no input
+  callback registered for it. `AvionicsDelegate` is blanket-implemented, so authoring a
+  delegate is the one `impl` for the hooks it handles, and `DeviceId::ALL` publishes the
+  list of built-in devices a plugin would otherwise hard-code.
 * Added the `avionics` module wrapping `XPLMDisplay.h`'s cockpit devices, starting
   with the handles that drive a built-in device. A handle is
   `Avionics<Ownership, Content>`: the first marker says who owns the device -

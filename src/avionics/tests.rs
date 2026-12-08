@@ -87,6 +87,33 @@ static LAST_RHEO: Mutex<Option<f32>> = Mutex::new(None);
 static LAST_POPUP_VISIBLE: Mutex<Option<i32>> = Mutex::new(None);
 static LAST_GEOMETRY: Mutex<Option<[i32; 4]>> = Mutex::new(None);
 static LAST_GEOMETRY_OS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+/// One `XPLMCustomizeAvionics_t`, as the registration stub saw it.
+static LAST_CUSTOMIZE: Mutex<Option<CustomizeCall>> = Mutex::new(None);
+/// Which delegate's draw hooks ran, as `"<delegate>:<pass>:<device>"`.
+static DRAW_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A draw slot exactly as X-Plane receives it. Recorded as a callable pointer so a test
+/// can invoke the trampoline *through* the function pointer a registration installed.
+type DrawHook = Option<unsafe extern "C" fn(xplm_sys::XPLMDeviceID, c_int, *mut c_void) -> c_int>;
+
+/// A registration's arguments, with the slots that matter for assertions.
+///
+/// `refcon` is a `usize` rather than a pointer because this lives in a `Mutex` and a raw
+/// pointer is not `Send`; function pointers are, so the draw slots stay callable.
+#[derive(Copy, Clone)]
+struct CustomizeCall {
+    struct_size: c_int,
+    device_id: xplm_sys::XPLMDeviceID,
+    before: DrawHook,
+    after: DrawHook,
+    refcon: usize,
+    /// How many of the SDK's nine input slots were non-null. A draw-only delegate has
+    /// no input callbacks to register, so none of them may be filled: a stray pointer
+    /// here is a callback X-Plane would call with nothing behind it.
+    filled_input_slots: usize,
+    #[cfg(feature = "xplm440")]
+    content_type: xplm_sys::XPLMWindowContentType,
+}
 
 fn serialized() -> MutexGuard<'static, ()> {
     STUB_LOCK
@@ -137,6 +164,8 @@ fn reset() {
     *record(&LAST_POPUP_VISIBLE) = None;
     *record(&LAST_GEOMETRY) = None;
     *record(&LAST_GEOMETRY_OS) = None;
+    *record(&LAST_CUSTOMIZE) = None;
+    record(&DRAW_EVENTS).clear();
     SCRIPT_BOUND.store(0, Ordering::SeqCst);
     SCRIPT_POPUP_VISIBLE.store(0, Ordering::SeqCst);
     SCRIPT_POPPED_OUT.store(0, Ordering::SeqCst);
@@ -156,6 +185,39 @@ pub unsafe extern "C" fn XPLMGetAvionicsHandle(
 ) -> xplm_sys::XPLMAvionicsID {
     record(&CALLS).push("XPLMGetAvionicsHandle");
     *record(&LAST_DEVICE) = Some(in_device_id);
+    let scripted = *record(&SCRIPT_HANDLE);
+    scripted
+        .map(|address| address as *mut c_void)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMRegisterAvionicsCallbacksEx(
+    in_params: *mut xplm_sys::XPLMCustomizeAvionics_t,
+) -> xplm_sys::XPLMAvionicsID {
+    record(&CALLS).push("XPLMRegisterAvionicsCallbacksEx");
+    let params = unsafe { &*in_params };
+    let input_slots = [
+        params.bezelClickCallback.is_some(),
+        params.bezelRightClickCallback.is_some(),
+        params.bezelScrollCallback.is_some(),
+        params.bezelCursorCallback.is_some(),
+        params.screenTouchCallback.is_some(),
+        params.screenRightTouchCallback.is_some(),
+        params.screenScrollCallback.is_some(),
+        params.screenCursorCallback.is_some(),
+        params.keyboardCallback.is_some(),
+    ];
+    *record(&LAST_CUSTOMIZE) = Some(CustomizeCall {
+        struct_size: params.structSize,
+        device_id: params.deviceId,
+        before: params.drawCallbackBefore,
+        after: params.drawCallbackAfter,
+        refcon: params.refcon as usize,
+        filled_input_slots: input_slots.iter().filter(|filled| **filled).count(),
+        #[cfg(feature = "xplm440")]
+        content_type: params.contentType,
+    });
     let scripted = *record(&SCRIPT_HANDLE);
     scripted
         .map(|address| address as *mut c_void)
@@ -348,7 +410,27 @@ fn device_ids_carry_the_sdk_enumeration() {
     for (id, value) in expected {
         assert_eq!(*id as i32, *value, "{id:?} discriminant");
         assert_eq!(id.as_xplm(), *value, "{id:?} as XPLMDeviceID");
+        // And back again, because a callback hands us one of these as a plain `int`.
+        assert_eq!(
+            DeviceId::from_xplm(*value),
+            Some(*id),
+            "{id:?} must survive the round trip"
+        );
     }
+    // The list `from_xplm` searches must be exactly this enumeration: a variant left
+    // out of it would come back as `None`, i.e. a device whose callbacks we ignore.
+    let listed: Vec<DeviceId> = expected.iter().map(|(id, _)| *id).collect();
+    assert_eq!(DeviceId::ALL, listed.as_slice());
+}
+
+#[test]
+fn a_device_id_outside_the_enumeration_is_none() {
+    // 23 is a hole X-Plane itself leaves (the Airbus MCDU 3 is 24, not 20), so an
+    // in-range value genuinely can name nothing, and a made-up high value must not
+    // wrap into a real device either.
+    assert_eq!(DeviceId::from_xplm(23), None);
+    assert_eq!(DeviceId::from_xplm(-1), None);
+    assert_eq!(DeviceId::from_xplm(1000), None);
 }
 
 // ---- Getting a handle ------------------------------------------------
@@ -438,13 +520,15 @@ fn only_the_provenances_that_release_a_simulator_resource_name_a_call() {
     // and a borrowed one releases nothing - which is also why it is not guarded
     // against the wrong thread (there is no call to get wrong).
     assert_eq!(<SimOwned as Ownership>::RELEASE_CALL, None);
+    // Both descriptions are what the same-thread guard prints, so they name the handle
+    // and the call the panic was about to make.
     assert_eq!(
         <SimCustomized as Ownership>::RELEASE_CALL,
-        Some("XPLMUnregisterAvionicsCallbacks")
+        Some("avionics::Avionics (XPLMUnregisterAvionicsCallbacks)")
     );
     assert_eq!(
         <Created as Ownership>::RELEASE_CALL,
-        Some("XPLMDestroyAvionics")
+        Some("avionics::Avionics (XPLMDestroyAvionics)")
     );
 }
 
@@ -642,4 +726,454 @@ fn geometry_reads_and_writes_the_four_edges_in_the_sdk_order() {
 
     avionics.set_geometry_os(Rect::from_left_top_right_bottom(20, 800, 600, 300));
     assert_eq!(*record(&LAST_GEOMETRY_OS), Some([20, 800, 600, 300]));
+}
+
+// ---- Customizing a built-in device ----------------------------------
+
+/// A delegate that records the draw hooks X-Plane reaches and answers `before_draw`
+/// from a script. The name is part of every event, so a test can tell two live
+/// customizations apart even though both use this one type.
+#[derive(Default)]
+struct Recorder {
+    name: &'static str,
+    answer: BeforeDraw,
+}
+
+// No `impl AvionicsDelegate`: the root trait is blanket-implemented, so a delegate
+// writes only the capability trait its hooks live in.
+impl BuiltinDraw for Recorder {
+    fn before_draw(&mut self, device: DeviceId) -> BeforeDraw {
+        record(&DRAW_EVENTS).push(format!("{}:before:{device:?}", self.name));
+        self.answer
+    }
+
+    fn after_draw(&mut self, device: DeviceId) {
+        record(&DRAW_EVENTS).push(format!("{}:after:{device:?}", self.name));
+    }
+}
+
+/// Customizes `device` with `recorder`, with the stubs scripted to accept the
+/// registration.
+fn customize_with(
+    device: DeviceId,
+    recorder: Recorder,
+    draw_before: bool,
+    draw_after: bool,
+) -> Avionics<SimCustomized, OpenGl> {
+    *record(&SCRIPT_HANDLE) = Some(fake_handle() as usize);
+    Avionics::customize_gl(
+        &CustomizeOptions {
+            device,
+            draw_before,
+            draw_after,
+        },
+        recorder,
+    )
+    .expect("stubbed registration should be accepted")
+}
+
+/// A customized handle for `device` with both draw passes requested.
+fn customized(device: DeviceId, name: &'static str) -> Avionics<SimCustomized, OpenGl> {
+    customize_with(
+        device,
+        Recorder {
+            name,
+            answer: BeforeDraw::default(),
+        },
+        true,
+        true,
+    )
+}
+
+/// Takes the registration the stub recorded, so a test can inspect it and then call
+/// back through it. Every recorded slot points into the handle's delegate box, so a
+/// test must keep that handle alive until after its last call-back.
+fn captured_customize() -> CustomizeCall {
+    record(&LAST_CUSTOMIZE)
+        .take()
+        .expect("the registration stub should have recorded the struct")
+}
+
+#[test]
+fn a_customization_fills_only_the_requested_draw_slots() {
+    let _guard = serialized();
+    reset();
+    let address = fake_handle() as usize;
+    *record(&SCRIPT_HANDLE) = Some(address);
+
+    let before_only = Avionics::customize_gl(
+        &CustomizeOptions {
+            device: DeviceId::G1000Mfd,
+            draw_before: true,
+            draw_after: false,
+        },
+        Recorder {
+            name: "probe",
+            answer: BeforeDraw::default(),
+        },
+    )
+    .expect("stubbed registration should be accepted");
+
+    assert_eq!(
+        calls(),
+        vec!["XPLMRegisterAvionicsCallbacksEx"],
+        "customizing is exactly one registration"
+    );
+    let call = captured_customize();
+    assert_eq!(
+        call.struct_size,
+        mem::size_of::<xplm_sys::XPLMCustomizeAvionics_t>() as c_int,
+        "X-Plane reads the struct size to decide which fields exist"
+    );
+    assert_eq!(call.device_id, DeviceId::G1000Mfd.as_xplm());
+    assert!(call.before.is_some(), "the before pass was requested");
+    assert!(
+        call.after.is_none(),
+        "an unrequested pass must stay a null slot, not a callback that does nothing"
+    );
+    assert_eq!(
+        call.filled_input_slots, 0,
+        "a delegate that cannot handle input must not have input registered for it"
+    );
+    assert_ne!(
+        call.refcon, 0,
+        "a callback that cannot find its delegate is worse than no callback"
+    );
+    #[cfg(feature = "xplm440")]
+    assert_eq!(
+        call.content_type,
+        xplm_sys::xplm_WindowContentTypeOpenGL as xplm_sys::XPLMWindowContentType,
+        "customize_gl is the OpenGL customizer"
+    );
+
+    // The handle is a real one for the device we asked about, and says so.
+    assert_eq!(unsafe { before_only.handle() } as usize, address);
+    assert_eq!(before_only.device(), DeviceId::G1000Mfd);
+    let debug = format!("{before_only:?}");
+    assert!(
+        debug.contains("SimCustomized") && debug.contains("OpenGl"),
+        "Debug must say whose device this is and how its screen is drawn, got {debug}"
+    );
+
+    // The mirror image: only the after pass.
+    drop(before_only);
+    let after_only = customize_with(
+        DeviceId::Mcdu2,
+        Recorder {
+            name: "probe",
+            answer: BeforeDraw::default(),
+        },
+        false,
+        true,
+    );
+    let call = captured_customize();
+    assert!(call.before.is_none(), "the before pass was not requested");
+    assert!(call.after.is_some(), "the after pass was requested");
+    assert_eq!(call.device_id, DeviceId::Mcdu2.as_xplm());
+    drop(after_only);
+}
+
+#[test]
+fn a_refused_customization_holds_nothing() {
+    let _guard = serialized();
+    reset();
+    *record(&SCRIPT_HANDLE) = None; // the null refusal
+
+    let refused = Avionics::customize_gl(
+        &CustomizeOptions {
+            device: DeviceId::Mcdu1,
+            draw_before: true,
+            draw_after: false,
+        },
+        Recorder {
+            name: "probe",
+            answer: BeforeDraw::default(),
+        },
+    );
+    assert!(
+        matches!(refused, Err(Error::AlreadyCustomized(DeviceId::Mcdu1))),
+        "a null from the registration means this plugin already customizes that device"
+    );
+    assert_eq!(
+        calls(),
+        vec!["XPLMRegisterAvionicsCallbacksEx"],
+        "a refused registration must be followed by neither an unregistering nor a destroy"
+    );
+}
+
+#[test]
+fn the_draw_trampoline_dispatches_on_the_pass_flag() {
+    let _guard = serialized();
+    reset();
+    let avionics = customized(DeviceId::Mcdu1, "probe");
+    let call = captured_customize();
+    let before = call.before.expect("both passes were requested");
+    let after = call.after.expect("both passes were requested");
+    let device = call.device_id;
+
+    // X-Plane says which pass it is calling for, and both slots got the same function,
+    // so the flag - not the slot - is what decides which hook runs. The device id it
+    // hands a callback is the one we registered, so that is what these calls pass.
+    let returned = unsafe { before(device, 1, call.refcon as *mut c_void) };
+    assert_eq!(
+        *record(&DRAW_EVENTS),
+        vec!["probe:before:Mcdu1".to_string()],
+        "the before pass must reach before_draw for the device we registered"
+    );
+    assert_eq!(
+        returned, 1,
+        "the defaulted answer is to let X-Plane draw, i.e. the SDK's true"
+    );
+
+    record(&DRAW_EVENTS).clear();
+    let returned = unsafe { after(device, 0, call.refcon as *mut c_void) };
+    assert_eq!(
+        *record(&DRAW_EVENTS),
+        vec!["probe:after:Mcdu1".to_string()],
+        "the after pass must reach after_draw"
+    );
+    assert_eq!(
+        returned, 1,
+        "the after pass returns nothing meaningful, so report the harmless answer"
+    );
+
+    // Any nonzero flag means "before", and any zero means "after": X-Plane is not
+    // contractually limited to 0 and 1.
+    record(&DRAW_EVENTS).clear();
+    unsafe { before(device, 7, call.refcon as *mut c_void) };
+    assert_eq!(
+        *record(&DRAW_EVENTS),
+        vec!["probe:before:Mcdu1".to_string()],
+        "a nonzero pass flag is the before pass"
+    );
+    drop(avionics);
+}
+
+#[test]
+fn before_draw_decides_whether_x_plane_still_draws() {
+    let _guard = serialized();
+    reset();
+    let suppress = customize_with(
+        DeviceId::Gns530_1,
+        Recorder {
+            name: "probe",
+            answer: BeforeDraw::Suppress,
+        },
+        true,
+        false,
+    );
+    let call = captured_customize();
+    let hook = call.before.expect("the before pass was requested");
+
+    assert_eq!(
+        unsafe { hook(call.device_id, 1, call.refcon as *mut c_void) },
+        0,
+        "Suppress must reach X-Plane as its false, or the device draws twice"
+    );
+    drop(suppress);
+
+    reset();
+    let let_draw = customize_with(
+        DeviceId::Gns530_1,
+        Recorder {
+            name: "probe",
+            answer: BeforeDraw::LetXPlaneDraw,
+        },
+        true,
+        false,
+    );
+    let call = captured_customize();
+    let hook = call.before.expect("the before pass was requested");
+    assert_eq!(
+        unsafe { hook(call.device_id, 1, call.refcon as *mut c_void) },
+        1,
+        "LetXPlaneDraw must reach X-Plane as its true"
+    );
+    drop(let_draw);
+}
+
+#[test]
+fn the_refcon_selects_the_delegate_that_registered() {
+    let _guard = serialized();
+    reset();
+    let first = customized(DeviceId::Mcdu1, "first");
+    let first_call = captured_customize();
+    let second = customized(DeviceId::Gns530_1, "second");
+    let second_call = captured_customize();
+
+    assert_ne!(
+        first_call.refcon, second_call.refcon,
+        "two registrations must not share a delegate slot"
+    );
+    let first_hook = first_call.before.expect("both requested the before pass");
+    let second_hook = second_call.before.expect("both requested the before pass");
+
+    // Both registrations installed the *same* instantiated trampoline, so the only thing
+    // that can tell these two delegates apart is the refcon.
+    unsafe { first_hook(first_call.device_id, 1, first_call.refcon as *mut c_void) };
+    assert_eq!(
+        *record(&DRAW_EVENTS),
+        vec!["first:before:Mcdu1".to_string()],
+        "the first registration must reach its own delegate and its own device"
+    );
+
+    record(&DRAW_EVENTS).clear();
+    unsafe { second_hook(second_call.device_id, 1, second_call.refcon as *mut c_void) };
+    assert_eq!(
+        *record(&DRAW_EVENTS),
+        vec!["second:before:Gns530_1".to_string()],
+        "and the second must not reach the first's delegate"
+    );
+    drop(first);
+    drop(second);
+}
+
+#[test]
+fn an_argument_we_cannot_name_reaches_no_delegate() {
+    let _guard = serialized();
+    reset();
+    let avionics = customized(DeviceId::Mcdu1, "probe");
+    let call = captured_customize();
+    let hook = call.before.expect("the before pass was requested");
+
+    // 23 names no built-in device, so there is no `DeviceId` to hand on. Report it and
+    // let X-Plane draw: suppressing the device on the strength of a value we cannot
+    // identify would turn a confusion into a blank screen.
+    assert_eq!(
+        unsafe { hook(23, 1, call.refcon as *mut c_void) },
+        1,
+        "an unrecognized device id must not suppress X-Plane's drawing"
+    );
+    record(&DRAW_EVENTS).clear();
+
+    // Every registration this module makes names a live delegate, so a null refcon can
+    // only be our own bug - and the answer to that is to report it, not to dereference
+    // it.
+    assert_eq!(
+        unsafe { hook(call.device_id, 1, std::ptr::null_mut()) },
+        1,
+        "a null refcon must not reach a delegate either"
+    );
+    assert!(
+        record(&DRAW_EVENTS).is_empty(),
+        "neither unusable argument may reach a delegate, got {:?}",
+        record(&DRAW_EVENTS)
+    );
+    drop(avionics);
+}
+
+#[test]
+fn dropping_a_customized_handle_unregisters_rather_than_destroys() {
+    let _guard = serialized();
+    let avionics = customized(DeviceId::Mcdu2, "probe");
+    let address = unsafe { avionics.handle() } as usize;
+    reset();
+
+    drop(avionics);
+
+    assert_eq!(
+        calls(),
+        vec!["XPLMUnregisterAvionicsCallbacks"],
+        "a customized handle releases exactly the callbacks it registered, and must          never call XPLMDestroyAvionics - the device belongs to X-Plane"
+    );
+    assert_eq!(
+        last_handle(),
+        Some(address),
+        "the unregistering must name this handle, not some other customization"
+    );
+}
+
+#[test]
+fn a_customized_and_a_borrowed_handle_for_one_device_are_independent() {
+    let _guard = serialized();
+    reset();
+    let borrowed_handle = borrowed();
+    let customized_handle = customized(DeviceId::Mcdu1, "probe");
+    reset();
+
+    drop(customized_handle);
+    assert_eq!(
+        calls(),
+        vec!["XPLMUnregisterAvionicsCallbacks"],
+        "the customization is released by unregistering, which is its own resource"
+    );
+
+    SCRIPT_BOUND.store(1, Ordering::SeqCst);
+    assert!(
+        borrowed_handle.is_bound(),
+        "the borrowed handle must still reach X-Plane after the customization went away"
+    );
+    assert_eq!(borrowed_handle.device(), DeviceId::Mcdu1);
+
+    drop(borrowed_handle);
+    assert_eq!(
+        calls().last().copied(),
+        Some("XPLMIsAvionicsBound"),
+        "and releasing the borrowed handle still calls nothing"
+    );
+}
+
+/// Only meaningful in a debug build, where the same-thread guard exists: the release of
+/// a customized handle is the first avionics teardown that calls the SDK, so this is
+/// what pins both the wiring and the message it prints.
+#[cfg(debug_assertions)]
+#[test]
+fn dropping_a_customized_handle_on_another_thread_panics_before_unregistering() {
+    let _guard = serialized();
+    reset();
+    let avionics = customized(DeviceId::Mcdu1, "probe");
+    // The registration is legitimately in the log by now; what must never appear is the
+    // unregistering the guard is supposed to refuse.
+    reset();
+
+    // `Avionics` is `!Send`, so reaching another thread needs the kind of `unsafe` a
+    // handle stashed in a `static`, or leaked with `Box::into_raw` and reclaimed later,
+    // effectively performs.
+    struct SendPtr(*mut Avionics<SimCustomized, OpenGl>);
+    // SAFETY: test-only stand-in for that pattern; the handle is dropped exactly once,
+    // in the spawned thread.
+    unsafe impl Send for SendPtr {}
+    // Taken through a method, not `raw.0`: a field path in the closure body would
+    // capture the `!Send` raw pointer itself instead of the wrapper.
+    impl SendPtr {
+        fn into_raw(self) -> *mut Avionics<SimCustomized, OpenGl> {
+            self.0
+        }
+    }
+
+    let raw = SendPtr(Box::into_raw(Box::new(avionics)));
+    let message = std::thread::spawn(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(raw.into_raw()) });
+        }))
+        .err()
+        .map(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_string())
+                })
+                .unwrap_or_default()
+        })
+        .expect("the guard must panic on the spawned thread")
+    })
+    .join()
+    .expect("the guard must panic, not abort the process");
+
+    assert!(
+        message.contains("avionics::Avionics (XPLMUnregisterAvionicsCallbacks) must be released"),
+        "the panic must name the handle and the call it was about to make, got: {message}"
+    );
+    assert!(
+        message.contains("X-Plane's API is main-thread only"),
+        "the panic must say why, got: {message}"
+    );
+    assert!(
+        calls().is_empty(),
+        "the guard must fire before the SDK call, not after it, got {:?}",
+        calls()
+    );
 }
