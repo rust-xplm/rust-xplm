@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+* Every RAII handle now records the thread it was created on and, in debug builds,
+  panics if it is released on a different one - naming the handle and the SDK call it
+  was about to make (`window::Window (XPLMDestroyWindow)`, and likewise for
+  `Draw`, `Object`, `terrain::Probe`, `Instance`, `FlightLoop`, `OwnedCommand`, the
+  four menu types, and `SoundChannel::stop`). Handles were already `!Send`, so safe
+  code could not move one across threads; what this catches is a handle stashed behind
+  `unsafe` and a callback this crate delivers arriving on an unexpected thread.
+  X-Plane's own response to off-main-thread API use is a process exit with a
+  `threading violation` line in Log.txt, so a Rust panic with a backtrace is the more
+  useful report. Release builds are unaffected.
 * Added the `weather` module wrapping `XPLMWeather.h`'s enhanced weather system.
   `weather_at_location` reads the simulated conditions at a point along with a
   `WeatherDetail` saying whether they rest on an airport-specific METAR or on the

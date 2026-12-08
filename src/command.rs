@@ -3,6 +3,8 @@ use std::ffi::NulError;
 use std::ops::DerefMut;
 use std::os::raw::{c_int, c_void};
 
+use crate::internal::SameThread;
+
 use xplm_sys::*;
 
 /// A command created by X-Plane or another plugin, that can be triggered
@@ -182,6 +184,9 @@ pub struct OwnedCommand {
     data: Box<OwnedCommandData>,
     /// The handler callback, used to unregister
     callback: XPLMCommandCallback_f,
+    // Debug-build guard: this handle's release must run on the thread that
+    // created it. See `internal::SameThread`.
+    created_on: SameThread,
 }
 
 impl OwnedCommand {
@@ -207,12 +212,15 @@ impl OwnedCommand {
         Ok(OwnedCommand {
             data,
             callback: Some(command_handler::<H>),
+            created_on: SameThread::capture(),
         })
     }
 }
 
 impl Drop for OwnedCommand {
     fn drop(&mut self) {
+        self.created_on
+            .assert_same("command::OwnedCommand (XPLMUnregisterCommandHandler)");
         let data_ptr: *mut OwnedCommandData = self.data.deref_mut();
         unsafe {
             XPLMUnregisterCommandHandler(self.data.id, self.callback, 1, data_ptr as *mut c_void);

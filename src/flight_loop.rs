@@ -55,6 +55,8 @@ use std::fmt;
 use std::mem;
 use std::ops::DerefMut;
 use std::os::raw::*;
+
+use crate::internal::SameThread;
 use std::time::Duration;
 
 /// Tracks a flight loop callback, which can be called by X-Plane periodically for calculations
@@ -159,6 +161,9 @@ struct LoopData {
     loop_id: Option<xplm_sys::XPLMFlightLoopID>,
     /// The callback (stored here but not used)
     callback: Box<dyn FlightLoopCallback>,
+    // Debug-build guard: this handle's release must run on the thread that
+    // created it. See `internal::SameThread`.
+    created_on: SameThread,
 }
 
 impl fmt::Debug for LoopData {
@@ -178,6 +183,7 @@ impl LoopData {
             loop_result: None,
             loop_id: None,
             callback: Box::new(callback),
+            created_on: SameThread::capture(),
         }
     }
 
@@ -191,6 +197,9 @@ impl LoopData {
 impl Drop for LoopData {
     fn drop(&mut self) {
         if let Some(loop_id) = self.loop_id {
+            // Only a registered loop reaches the SDK, so only it needs the guard.
+            self.created_on
+                .assert_same("flight_loop::FlightLoop (XPLMDestroyFlightLoop)");
             unsafe { xplm_sys::XPLMDestroyFlightLoop(loop_id) }
         }
     }

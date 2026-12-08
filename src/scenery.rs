@@ -112,6 +112,7 @@ use std::mem;
 use std::os::raw::{c_char, c_int, c_void};
 
 use crate::geometry::{EulerAngles, Vector3};
+use crate::internal::SameThread;
 
 mod magnetic;
 mod terrain;
@@ -159,6 +160,9 @@ pub struct Object {
     /// keeps its own copy in the completion slot so the delivered `Object` can
     /// be built with it.
     path: CString,
+    // Debug-build guard: this handle's release must run on the thread that
+    // created it. See `internal::SameThread`.
+    created_on: SameThread,
 }
 
 impl Object {
@@ -181,7 +185,11 @@ impl Object {
         if handle.is_null() {
             return Err(ObjectError::LoadFailed);
         }
-        Ok(Object { handle, path })
+        Ok(Object {
+            handle,
+            path,
+            created_on: SameThread::capture(),
+        })
     }
 
     /// Start loading an `OBJ` in the background and return immediately; the
@@ -248,6 +256,7 @@ impl Object {
         Ok(Object {
             handle,
             path: self.path.clone(),
+            created_on: SameThread::capture(),
         })
     }
 
@@ -279,12 +288,15 @@ impl Object {
         Object {
             handle,
             path: CString::new(path).expect("test path without a NUL byte"),
+            created_on: SameThread::capture(),
         }
     }
 }
 
 impl Drop for Object {
     fn drop(&mut self) {
+        self.created_on
+            .assert_same("scenery::Object (XPLMUnloadObject)");
         unsafe { xplm_sys::XPLMUnloadObject(self.handle) };
     }
 }
@@ -314,6 +326,10 @@ unsafe extern "C" fn object_loaded_trampoline(
         Ok(Object {
             handle: in_object,
             path,
+            // Captured inside the completion callback: if X-Plane ever delivered
+            // this off the main thread, the guard reports the mismatch when the
+            // object is released later on the main thread.
+            created_on: SameThread::capture(),
         })
     };
     done.object_loaded(result);
@@ -692,6 +708,53 @@ mod tests {
         drop(moved);
         assert_eq!(UNLOAD_CALLS.load(Ordering::SeqCst), unloads + 1);
         assert_eq!(*record(&UNLOADED), vec![handle]);
+    }
+
+    /// The debug guard is wired into the release path, not merely available: an
+    /// object dropped on a thread other than the one that loaded it must panic
+    /// *before* `XPLMUnloadObject` is reached.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn drop_on_another_thread_panics_before_the_sdk_call() {
+        let _guard = serialized();
+        reset();
+        let (_, unloads, _, _) = counters();
+        let object = Object::load("Objects/mill.obj").expect("stub load should succeed");
+
+        // `Object` is `!Send` (and so is a raw pointer), so reaching another thread
+        // needs the kind of `unsafe` an object stashed in a `static`, or leaked with
+        // `Box::into_raw` and reclaimed later, would effectively perform.
+        struct SendPtr(*mut Object);
+        // SAFETY: test-only stand-in for the leak-a-handle pattern above; the object
+        // is dropped exactly once, in the spawned thread.
+        unsafe impl Send for SendPtr {}
+        // Taken through a method, not `raw.0`: a field path in the closure body would
+        // capture the `!Send` raw pointer itself instead of the wrapper.
+        impl SendPtr {
+            fn into_raw(self) -> *mut Object {
+                self.0
+            }
+        }
+
+        let raw = SendPtr(Box::into_raw(Box::new(object)));
+        let panicked = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(unsafe { Box::from_raw(raw.into_raw()) });
+            }))
+            .is_err()
+        })
+        .join()
+        .expect("the guard must panic, not abort the process");
+
+        assert!(
+            panicked,
+            "dropping an object off its loading thread must panic in a debug build"
+        );
+        assert_eq!(
+            UNLOAD_CALLS.load(Ordering::SeqCst),
+            unloads,
+            "the guard must fire before the SDK call, not after it"
+        );
     }
 
     #[test]

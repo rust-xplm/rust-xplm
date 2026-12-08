@@ -7,6 +7,7 @@ use std::rc::Rc;
 use xplm_sys;
 
 use crate::command::Command;
+use crate::internal::SameThread;
 
 /// Something that can be added to a menu
 #[derive(Debug, Clone)]
@@ -111,6 +112,9 @@ pub struct Menu {
     children: RefCell<Vec<Box<Item>>>,
     /// The status of this menu
     state: Cell<MenuState>,
+    // Debug-build guard: this handle's release must run on the thread that
+    // created it. See `internal::SameThread`.
+    created_on: SameThread,
 }
 
 impl Menu {
@@ -124,6 +128,7 @@ impl Menu {
             name: RefCell::new(name),
             children: RefCell::new(Vec::new()),
             state: Cell::new(MenuState::Free),
+            created_on: SameThread::capture(),
         })
     }
 
@@ -312,6 +317,10 @@ impl Drop for Menu {
             index_in_parent,
         } = self.state.get()
         {
+            // Only a menu that was actually added reaches X-Plane, so only it needs
+            // the guard.
+            self.created_on
+                .assert_same("menu::Menu (XPLMRemoveMenuItem)");
             self.remove_from_menu(parent, index_in_parent);
         }
     }
@@ -346,6 +355,9 @@ pub struct ActionItem {
     in_menu: Cell<Option<InMenu>>,
     /// The item click handler
     handler: Box<RefCell<dyn MenuClickHandler>>,
+    // Debug-build guard: this handle's release must run on the thread that
+    // created it. See `internal::SameThread`.
+    created_on: SameThread,
 }
 
 impl ActionItem {
@@ -362,6 +374,7 @@ impl ActionItem {
             name: RefCell::new(name),
             in_menu: Cell::new(None),
             handler: Box::new(RefCell::new(handler)),
+            created_on: SameThread::capture(),
         })
     }
 
@@ -430,6 +443,8 @@ impl ActionItem {
 impl Drop for ActionItem {
     fn drop(&mut self) {
         if let Some(in_menu) = self.in_menu.get() {
+            self.created_on
+                .assert_same("menu::ActionItem (XPLMRemoveMenuItem)");
             self.remove_from_menu(in_menu.parent, in_menu.index);
         }
     }
@@ -469,6 +484,9 @@ pub struct CommandItem {
     in_menu: Cell<Option<InMenu>>,
     /// The item click handler
     command: Command,
+    // Debug-build guard: this handle's release must run on the thread that
+    // created it. See `internal::SameThread`.
+    created_on: SameThread,
 }
 
 /// Errors possible when creating a CommandItem
@@ -489,6 +507,7 @@ impl CommandItem {
             in_menu: Cell::new(None),
             command: Command::find(cmdname)
                 .map_err(|_| CommandItemCreateError::CommandFindError)?,
+            created_on: SameThread::capture(),
         })
     }
     pub fn name(&self) -> String {
@@ -546,6 +565,8 @@ impl CommandItem {
 impl Drop for CommandItem {
     fn drop(&mut self) {
         if let Some(in_menu) = self.in_menu.get() {
+            self.created_on
+                .assert_same("menu::CommandItem (XPLMRemoveMenuItem)");
             self.remove_from_menu(in_menu.parent, in_menu.index);
         }
     }
@@ -573,6 +594,9 @@ pub struct CheckItem {
     in_menu: Cell<Option<InMenu>>,
     /// The check handler
     handler: Box<RefCell<dyn CheckHandler>>,
+    // Debug-build guard: this handle's release must run on the thread that
+    // created it. See `internal::SameThread`.
+    created_on: SameThread,
 }
 
 impl CheckItem {
@@ -591,6 +615,7 @@ impl CheckItem {
             checked: Cell::new(checked),
             in_menu: Cell::new(None),
             handler: Box::new(RefCell::new(handler)),
+            created_on: SameThread::capture(),
         })
     }
     /// Returns true if this item is checked
@@ -702,6 +727,8 @@ impl CheckItem {
 impl Drop for CheckItem {
     fn drop(&mut self) {
         if let Some(in_menu) = self.in_menu.get() {
+            self.created_on
+                .assert_same("menu::CheckItem (XPLMRemoveMenuItem)");
             self.remove_from_menu(in_menu.parent, in_menu.index);
         }
     }

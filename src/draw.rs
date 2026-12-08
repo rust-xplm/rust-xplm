@@ -1,6 +1,8 @@
 use std::os::raw::*;
 use xplm_sys;
 
+use super::internal::SameThread;
+
 /// A callback that can be called while X-Plane draws graphics
 pub trait DrawCallback: 'static {
     /// Draws
@@ -26,6 +28,9 @@ pub struct Draw {
     callback_ptr: *mut c_void,
     /// The C callback (used when unregistering)
     c_callback: xplm_sys::XPLMDrawCallback_f,
+    // Debug-build guard: this handle's release must run on the thread that
+    // created it. See `internal::SameThread`.
+    created_on: SameThread,
 }
 
 impl Draw {
@@ -48,6 +53,7 @@ impl Draw {
                 phase,
                 callback_ptr: callback_ptr as *mut _,
                 c_callback: Some(draw_callback::<C>),
+                created_on: SameThread::capture(),
             })
         } else {
             Err(Error::UnsupportedPhase(phase))
@@ -58,6 +64,8 @@ impl Draw {
 impl Drop for Draw {
     /// Unregisters this draw callback
     fn drop(&mut self) {
+        self.created_on
+            .assert_same("draw::Draw (XPLMUnregisterDrawCallback)");
         let phase = self.phase.to_xplm();
         unsafe {
             xplm_sys::XPLMUnregisterDrawCallback(self.c_callback, phase, 0, self.callback_ptr);

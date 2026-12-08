@@ -129,6 +129,7 @@ use crate::geometry::{EulerAngles, Vector3};
 #[cfg(feature = "xplm440")]
 use std::os::raw::c_int;
 
+use crate::internal::SameThread;
 use crate::scenery::{DrawInfo, Object};
 
 /// The datarefs an [`Instance`] manipulates, in registration order.
@@ -381,6 +382,9 @@ pub struct Instance {
     /// per object for `Instance::new_ex` (xplm440); never empty.
     objects: Vec<Rc<Object>>,
     datarefs: Rc<InstanceDatarefs>,
+    // Debug-build guard: this handle's release must run on the thread that
+    // created it. See `internal::SameThread`.
+    created_on: SameThread,
 }
 
 impl Instance {
@@ -409,6 +413,7 @@ impl Instance {
             handle,
             objects: vec![object],
             datarefs,
+            created_on: SameThread::capture(),
         })
     }
 
@@ -463,6 +468,7 @@ impl Instance {
                 .map(|entry| entry.object.clone())
                 .collect(),
             datarefs: Rc::clone(&options.datarefs),
+            created_on: SameThread::capture(),
         })
     }
 
@@ -583,6 +589,8 @@ impl Drop for Instance {
         // are still responsible for releasing the OBJ ref" and that the instance
         // "will maintain its own reference", and this ordering is sound under
         // either.
+        self.created_on
+            .assert_same("instance::Instance (XPLMDestroyInstance)");
         unsafe { xplm_sys::XPLMDestroyInstance(self.handle) };
     }
 }

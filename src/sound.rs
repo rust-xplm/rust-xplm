@@ -87,6 +87,8 @@ use std::rc::Rc;
 
 use xplm_sys;
 
+use crate::internal::SameThread;
+
 /// The type of audio being played — the part of the simulated environment the
 /// audio belongs to, i.e. the output bus it is routed onto.
 ///
@@ -246,6 +248,9 @@ pub struct SoundChannel {
     /// Liveness/user-callback state; also referenced by the completion slot
     /// handed to X-Plane, so outliving this handle is safe.
     state: Rc<PlaybackState>,
+    // Debug-build guard: stopping a channel reaches X-Plane, which is main-thread
+    // only. See `internal::SameThread`.
+    created_on: SameThread,
 }
 
 impl SoundChannel {
@@ -311,6 +316,7 @@ impl SoundChannel {
             ptr,
             _buffer: buffer,
             state,
+            created_on: SameThread::capture(),
         })
     }
 
@@ -325,6 +331,8 @@ impl SoundChannel {
         // Mark dead before crossing into the SDK: the completion callback may
         // fire from here and must not see the channel as alive.
         self.state.alive.set(false);
+        self.created_on
+            .assert_same("sound::SoundChannel (XPLMStopAudio)");
         let status = unsafe { xplm_sys::XPLMStopAudio(self.ptr) };
         map_fmod(status)
     }

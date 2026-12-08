@@ -50,6 +50,7 @@ use std::mem;
 use std::os::raw::c_int;
 
 use crate::geometry::Vector3;
+use crate::internal::SameThread;
 
 /// The algorithm a [`Probe`] uses to find terrain.
 ///
@@ -105,6 +106,9 @@ pub struct Probe {
     /// Never null: [`Probe::new`] rejects a null handle.
     handle: xplm_sys::XPLMProbeRef,
     kind: ProbeType,
+    // Debug-build guard: this handle's release must run on the thread that
+    // created it. See `internal::SameThread`.
+    created_on: SameThread,
 }
 
 impl Probe {
@@ -115,7 +119,11 @@ impl Probe {
         if handle.is_null() {
             return None;
         }
-        Some(Probe { handle, kind })
+        Some(Probe {
+            handle,
+            kind,
+            created_on: SameThread::capture(),
+        })
     }
 
     /// The algorithm this probe uses.
@@ -174,6 +182,8 @@ impl Probe {
 
 impl Drop for Probe {
     fn drop(&mut self) {
+        self.created_on
+            .assert_same("scenery::terrain::Probe (XPLMDestroyProbe)");
         unsafe { xplm_sys::XPLMDestroyProbe(self.handle) };
     }
 }

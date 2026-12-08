@@ -7,6 +7,7 @@ use std::{ffi::NulError, mem};
 use xplm_sys;
 
 use super::geometry::{Point, Rect};
+use super::internal::SameThread;
 
 /// Cursor states that windows can apply
 #[derive(Debug, Default, Copy, Clone, Hash, Eq, PartialEq)]
@@ -126,6 +127,9 @@ pub struct Window {
     id: xplm_sys::XPLMWindowID,
     /// The delegate
     delegate: Box<dyn WindowDelegate>,
+    // Debug-build guard: this handle's release must run on the thread that
+    // created it. See `internal::SameThread`.
+    created_on: SameThread,
 }
 
 impl Window {
@@ -152,6 +156,7 @@ impl Window {
         let mut window_box = Box::new(Window {
             id: ptr::null_mut(),
             delegate: Box::new(delegate),
+            created_on: SameThread::capture(),
         });
         let window_ptr: *mut Window = &mut *window_box;
 
@@ -278,6 +283,8 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        self.created_on
+            .assert_same("window::Window (XPLMDestroyWindow)");
         unsafe {
             xplm_sys::XPLMDestroyWindow(self.id);
         }
