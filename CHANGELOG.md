@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+* Added `PanelGraphics`, the 4.4 panel-graphics renderer as a content choice, with
+  `Avionics::customize_panel_graphics` and `Avionics::create_panel_graphics` beside the
+  OpenGL ones. They are the same registration and the same device in every other respect -
+  same two draw passes, same nine input slots, same delegate traits, same
+  `ScreenCreateOptions`, same `needs_drawing`, same release - and differ in the one int
+  that tells X-Plane how to composite the screen. A plugin can therefore move a device
+  between the OpenGL bridge and panel graphics by changing the constructor call and the
+  drawing its delegate does, which is what keeping one options struct for both is for.
+  Panel-graphics content exists only on an `xplm440` build; below that the only screen a
+  handle can choose to draw is OpenGL's.
 * Added `DeviceId::Mcdu3`, X-Plane's third Airbus MCDU, which the SDK did not enumerate
   until 4.3 and which is therefore numbered 24 rather than following the pilot's and
   copilot's units. `DeviceId::ALL` includes it on an `xplm430` build and leaves it out
