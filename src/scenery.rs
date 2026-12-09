@@ -550,7 +550,6 @@ mod tests {
 
     static STUB_LOCK: Mutex<()> = Mutex::new(());
     static LOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static UNLOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
     static ASYNC_CALLS: AtomicUsize = AtomicUsize::new(0);
     static LOOKUP_CALLS: AtomicUsize = AtomicUsize::new(0);
     /// Set only while `XPLMLookupObjects` is invoking the enumerator.
@@ -558,8 +557,10 @@ mod tests {
     /// Make the next synchronous load fail, whatever the path.
     static FAIL_NEXT_LOAD: AtomicBool = AtomicBool::new(false);
     static LAST_LOAD_PATH: Mutex<Option<String>> = Mutex::new(None);
-    /// Addresses passed to `XPLMUnloadObject`, in call order.
-    static UNLOADED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    /// (address, thread) pairs passed to `XPLMUnloadObject`, in call order. The thread is part of
+    /// it because the stub is process-wide: every `Object` in the test binary is released through
+    /// it, including the ones other modules' tests hold.
+    static UNLOADED: Mutex<Vec<(usize, std::thread::ThreadId)>> = Mutex::new(Vec::new());
     /// (path, callback, refcon) of each `XPLMLoadObjectAsync` call, oldest
     /// first; tests pop these to deliver a load result by hand.
     static PENDING_ASYNC: Mutex<Vec<PendingAsync>> = Mutex::new(Vec::new());
@@ -608,14 +609,38 @@ mod tests {
         FAIL_NEXT_LOAD.store(false, Ordering::SeqCst);
     }
 
-    /// Snapshot of the stub call counters.
-    fn counters() -> (usize, usize, usize, usize) {
+    /// Snapshot of the stub call counters, deliberately excluding releases. An unload total is
+    /// nobody's to assert: other modules' `Object`s reach this same stub whenever they drop.
+    /// Assert about a handle with `unloads_of`, or about this thread with `unloads_here`.
+    fn counters() -> (usize, usize, usize) {
         (
             LOAD_CALLS.load(Ordering::SeqCst),
-            UNLOAD_CALLS.load(Ordering::SeqCst),
             ASYNC_CALLS.load(Ordering::SeqCst),
             LOOKUP_CALLS.load(Ordering::SeqCst),
         )
+    }
+
+    /// How many times `XPLMUnloadObject` saw this exact handle. Every fake handle is a leaked
+    /// allocation and none are reused, so the count belongs to this object alone, whichever thread
+    /// released it.
+    fn unloads_of(handle: xplm_sys::XPLMObjectRef) -> usize {
+        let handle = handle as usize;
+        record(&UNLOADED)
+            .iter()
+            .filter(|(seen, _)| *seen == handle)
+            .count()
+    }
+
+    /// How many times `XPLMUnloadObject` was called by the calling thread, for the cases with no
+    /// handle to name - a load that produced nothing cannot have unloaded anything. A foreign
+    /// release can only come from a thread that is alive while this one runs, so thread ids are
+    /// distinct here even though they are only unique among live threads.
+    fn unloads_here() -> usize {
+        let here = std::thread::current().id();
+        record(&UNLOADED)
+            .iter()
+            .filter(|(_, id)| *id == here)
+            .count()
     }
 
     #[no_mangle]
@@ -633,8 +658,7 @@ mod tests {
 
     #[no_mangle]
     pub unsafe extern "C" fn XPLMUnloadObject(in_object: xplm_sys::XPLMObjectRef) {
-        UNLOAD_CALLS.fetch_add(1, Ordering::SeqCst);
-        record(&UNLOADED).push(in_object as usize);
+        record(&UNLOADED).push((in_object as usize, std::thread::current().id()));
     }
 
     #[no_mangle]
@@ -692,7 +716,7 @@ mod tests {
     fn load_owns_one_reference_released_on_drop() {
         let _guard = serialized();
         reset();
-        let (loads, unloads, _, _) = counters();
+        let (loads, _, _) = counters();
         let obj = Object::load("Objects/mill.obj").expect("stub load should succeed");
         assert_eq!(LOAD_CALLS.load(Ordering::SeqCst), loads + 1);
         assert_eq!(
@@ -700,14 +724,17 @@ mod tests {
             Some("Objects/mill.obj".to_string()),
             "path must reach the SDK byte-for-byte"
         );
-        assert_eq!(UNLOAD_CALLS.load(Ordering::SeqCst), unloads);
 
-        let handle = obj.handle as usize;
+        let handle = obj.handle;
+        assert_eq!(unloads_of(handle), 0);
         let moved = obj; // Moving must not release the reference early.
-        assert_eq!(UNLOAD_CALLS.load(Ordering::SeqCst), unloads);
+        assert_eq!(unloads_of(handle), 0);
         drop(moved);
-        assert_eq!(UNLOAD_CALLS.load(Ordering::SeqCst), unloads + 1);
-        assert_eq!(*record(&UNLOADED), vec![handle]);
+        assert_eq!(
+            unloads_of(handle),
+            1,
+            "the one reference must be released exactly once"
+        );
     }
 
     /// The debug guard is wired into the release path, not merely available: an
@@ -718,8 +745,8 @@ mod tests {
     fn drop_on_another_thread_panics_before_the_sdk_call() {
         let _guard = serialized();
         reset();
-        let (_, unloads, _, _) = counters();
         let object = Object::load("Objects/mill.obj").expect("stub load should succeed");
+        let handle = object.handle;
 
         // `Object` is `!Send` (and so is a raw pointer), so reaching another thread
         // needs the kind of `unsafe` an object stashed in a `static`, or leaked with
@@ -751,8 +778,8 @@ mod tests {
             "dropping an object off its loading thread must panic in a debug build"
         );
         assert_eq!(
-            UNLOAD_CALLS.load(Ordering::SeqCst),
-            unloads,
+            unloads_of(handle),
+            0,
             "the guard must fire before the SDK call, not after it"
         );
     }
@@ -761,15 +788,16 @@ mod tests {
     fn failed_load_owns_nothing() {
         let _guard = serialized();
         reset();
-        let (loads, unloads, _, _) = counters();
+        let (loads, _, _) = counters();
+        let released = unloads_here();
         assert!(matches!(
             Object::load("Objects/MISSING.obj"),
             Err(ObjectError::LoadFailed)
         ));
         assert_eq!(LOAD_CALLS.load(Ordering::SeqCst), loads + 1);
         assert_eq!(
-            UNLOAD_CALLS.load(Ordering::SeqCst),
-            unloads,
+            unloads_here(),
+            released,
             "a failed load must never be unloaded"
         );
     }
@@ -778,7 +806,7 @@ mod tests {
     fn try_clone_adds_and_later_releases_a_reference() {
         let _guard = serialized();
         reset();
-        let (loads, unloads, _, _) = counters();
+        let (loads, _, _) = counters();
         let first = Object::load("Objects/mill.obj").unwrap();
         let second = first.try_clone().unwrap();
         assert_eq!(LOAD_CALLS.load(Ordering::SeqCst), loads + 2);
@@ -789,11 +817,17 @@ mod tests {
         FAIL_NEXT_LOAD.store(true, Ordering::SeqCst);
         assert!(matches!(first.try_clone(), Err(ObjectError::LoadFailed)));
 
+        let (first_handle, second_handle) = (first.handle, second.handle);
         drop(first);
+        assert_eq!(
+            (unloads_of(first_handle), unloads_of(second_handle)),
+            (1, 0),
+            "releasing one reference must not release the other"
+        );
         drop(second);
         assert_eq!(
-            UNLOAD_CALLS.load(Ordering::SeqCst),
-            unloads + 2,
+            (unloads_of(first_handle), unloads_of(second_handle)),
+            (1, 1),
             "each acquired reference must be released exactly once"
         );
     }
@@ -802,7 +836,8 @@ mod tests {
     fn nul_paths_never_reach_the_sdk() {
         let _guard = serialized();
         reset();
-        let (loads, unloads, asyncs, lookups) = counters();
+        let (loads, asyncs, lookups) = counters();
+        let released = unloads_here();
         assert!(matches!(
             Object::load("bad\0.obj"),
             Err(ObjectError::InvalidPath(_))
@@ -815,7 +850,16 @@ mod tests {
             lookup_objects("/airport/bad\0*", 0.0, 0.0),
             Err(ObjectError::InvalidPath(_))
         ));
-        assert_eq!(counters(), (loads, unloads, asyncs, lookups));
+        assert_eq!(
+            (
+                LOAD_CALLS.load(Ordering::SeqCst),
+                ASYNC_CALLS.load(Ordering::SeqCst),
+                LOOKUP_CALLS.load(Ordering::SeqCst),
+            ),
+            (loads, asyncs, lookups),
+            "a rejected path must not reach the SDK at all"
+        );
+        assert_eq!(unloads_here(), released);
     }
 
     // ---- Tests: asynchronous loading ------------------------------------
@@ -824,7 +868,7 @@ mod tests {
     fn async_load_delivers_a_loaded_object() {
         let _guard = serialized();
         reset();
-        let (loads, unloads, asyncs, _) = counters();
+        let (loads, asyncs, _) = counters();
         let delivered: Rc<RefCell<Option<Result<Object, ObjectError>>>> = Rc::default();
         let sink = Rc::clone(&delivered);
 
@@ -855,16 +899,22 @@ mod tests {
         let obj = delivered.expect("delivery should be Ok");
         assert_eq!(obj.path(), "Objects/tower.obj");
         assert_eq!(obj.handle as usize, handle as usize);
-        assert_eq!(UNLOAD_CALLS.load(Ordering::SeqCst), unloads);
+        assert_eq!(unloads_of(obj.handle), 0);
+        let delivered_handle = obj.handle;
         drop(obj);
-        assert_eq!(UNLOAD_CALLS.load(Ordering::SeqCst), unloads + 1);
+        assert_eq!(
+            unloads_of(delivered_handle),
+            1,
+            "a delivered object owns exactly one reference"
+        );
     }
 
     #[test]
     fn async_failure_reclaims_the_completion_slot() {
         let _guard = serialized();
         reset();
-        let (loads, unloads, asyncs, _) = counters();
+        let (loads, asyncs, _) = counters();
+        let released = unloads_here();
         let delivered: Rc<RefCell<Option<bool>>> = Rc::default();
         let sink = Rc::clone(&delivered);
         // Counts how often the closure (and its captured state) was dropped,
@@ -892,8 +942,8 @@ mod tests {
         assert_eq!(dropped.load(Ordering::SeqCst), 1, "slot must be reclaimed");
         assert_eq!(LOAD_CALLS.load(Ordering::SeqCst), loads);
         assert_eq!(
-            UNLOAD_CALLS.load(Ordering::SeqCst),
-            unloads,
+            unloads_here(),
+            released,
             "a null delivery owns no reference to release"
         );
     }
@@ -913,7 +963,7 @@ mod tests {
         let _guard = serialized();
         reset();
         *record(&LOOKUP_RESULTS) = scripts(&["a/one.obj", "b/two.obj", "c/three.obj"]);
-        let (loads, unloads, asyncs, lookups) = counters();
+        let (loads, asyncs, lookups) = counters();
 
         let paths = lookup_objects("/airport/objects/*", 47.45, -122.31).unwrap();
         assert_eq!(LOOKUP_CALLS.load(Ordering::SeqCst), lookups + 1);
@@ -925,7 +975,7 @@ mod tests {
             *record(&LAST_LOOKUP),
             Some(("/airport/objects/*".to_string(), 47.45, -122.31))
         );
-        let _ = (loads, unloads, asyncs);
+        let _ = (loads, asyncs);
 
         // Everything is already there, in the simulator's order, and
         // untransformed so it can go straight into `Object::load`.

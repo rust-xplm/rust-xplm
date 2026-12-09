@@ -1325,9 +1325,8 @@ impl<O: SimDevice, C: ContentOf<O>> Avionics<O, C> {
 impl<C: ContentOf<Created>> Avionics<Created, C> {
     /// The id string this created device is registered under.
     ///
-    /// This is what an aircraft's OBJ file must give an `ATTR_cockpit_device` polygon for
-    /// device to appear in that aircraft's 3-D cockpit, and it is unique to this
-    /// device among this plugin's.
+    /// This is what an aircraft's OBJ file must mark with `ATTR_cockpit_device` for the device to
+    /// appear in that aircraft's 3-D cockpit, and it is unique to this device among this plugin's.
     ///
     /// ```compile_fail
     /// // The two naming schemes follow the provenance: a built-in device has a
@@ -1672,7 +1671,7 @@ const MAX_DEVICE_ID_BYTES: usize = 64;
 /// Checks a created device's id string against what X-Plane requires of it.
 ///
 /// The header states the rules and enforces none: it copies whatever it is given, and an
-/// id that cannot match an `ATTR_cockpit_device` polygon leaves the plugin holding a
+/// id that cannot match an object's `ATTR_cockpit_device` leaves the plugin holding a
 /// device no cockpit can show - a black screen rather than an error. So the rules are
 /// checked here instead, and the reason says which one failed.
 pub(super) fn check_device_id(id: &str) -> Result<(), Error> {
