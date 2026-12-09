@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+* Added `Avionics::create_gl`, which makes a cockpit device of the plugin's own instead of
+  drawing over one of X-Plane's. `ScreenCreateOptions` says how big its screen and bezel
+  are (`geometry::Size` is new for extents X-Plane measures rather than places), what id
+  and name it is registered under, whether X-Plane should ask it to repaint every frame or
+  only when the handle says so with `needs_drawing`, and whether the screen's brightness is
+  the simulator's decision or the plugin's. `ScreenDraw` paints the screen and the bezel,
+  and `DeviceInput` answers the device's pointer and keyboard as for any other handle. A
+  created device is known by the id string an aircraft's OBJ file must reference, so
+  `device_id()` and `device_name()` stand where `device()` does: asking a created handle
+  for a `DeviceId`, a built-in one for a string, or either of them for `needs_drawing` does
+  not compile. `create_gl` refuses an id that breaks X-Plane's rules before making the
+  call, because X-Plane accepts anything and a bad id surfaces as a device no cockpit can
+  display. Releasing a created handle destroys the device - the one provenance that does.
 * Extended the `avionics` module with the pointer's side of a customization. A delegate
   now implements `DeviceInput` as well, whose nine hooks are X-Plane's input callbacks for
   a device: clicks on its screen and on its bezel, left button and right, the wheel over

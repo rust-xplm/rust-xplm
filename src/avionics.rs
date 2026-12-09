@@ -97,6 +97,15 @@
 //! event was ours - the SDK's word for that is "return true to consume", which is the
 //! opposite of what this crate's window delegates return.
 //!
+//! # Creating a device
+//!
+//! [`Avionics::create_gl`](crate::avionics::Avionics::create_gl) makes a device that is
+//! ours rather than X-Plane's: [`ScreenDraw`](crate::avionics::ScreenDraw) paints its
+//! screen and bezel, [`DeviceInput`](crate::avionics::DeviceInput) answers its pointer and
+//! keyboard, and releasing the handle destroys the device - the only provenance that does,
+//! which is why the call cannot be skipped or double-run. A created device is named by the
+//! id string an aircraft's OBJ file references, not by a [`DeviceId`](crate::avionics::DeviceId).
+//!
 //! # Call-site and threading
 //!
 //! Every call here is main-thread-only and meant to be made from a callback: the
@@ -112,12 +121,13 @@
 //! Nothing in this module needs a feature: the SDK introduced the whole AVIONICS
 //! API in 4.0 and the device callbacks in 4.1, and `xplm-sys` emits those always.
 
+use std::ffi::CString;
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem;
 use std::os::raw::{c_char, c_int, c_void};
 
-use crate::geometry::{Point, Rect};
+use crate::geometry::{Point, Rect, Size};
 use crate::internal::SameThread;
 use crate::window::{Cursor, KeyEvent, MouseAction, MouseEvent, ScrollEvent};
 
@@ -252,6 +262,17 @@ impl DeviceId {
 /// implementations, which is what makes the release behaviour below exhaustive
 /// rather than one branch among unlimited possibilities.
 pub trait Ownership: private::Sealed {
+    /// What a handle of this provenance is called: the SDK's enumeration for a device
+    /// of X-Plane's, or the two strings this plugin chose for a device of ours.
+    ///
+    /// `Avionics` stores one of these, which is why both naming schemes can coexist in
+    /// one type: the field's type follows the marker. Read it through the marker-bounded
+    /// methods [`Avionics::device`], [`Avionics::device_id`] and
+    /// [`Avionics::device_name`], which say in the type system which provenance has
+    /// which. Not part of the public API.
+    #[doc(hidden)]
+    type Identity: fmt::Debug;
+
     /// How this provenance's release reads to whoever has to debug it - the handle and
     /// the SDK call it makes, as in `"avionics::Avionics (XPLMDestroyAvionics)"` - or
     /// `None` if releasing it calls nothing.
@@ -286,7 +307,17 @@ pub trait Ownership: private::Sealed {
 /// methods below live in one impl block instead of two. Implementing it from outside
 /// this crate takes an [`Ownership`] implementation, which is sealed, so it cannot be
 /// added to.
-pub trait SimDevice: Ownership {}
+pub trait SimDevice: Ownership {
+    /// The built-in device a handle of this provenance names.
+    ///
+    /// This is how [`Avionics::device`] gets a [`DeviceId`] out of
+    /// [`Self::Identity`] without either a runtime branch or a bound the struct does not
+    /// have: the two simulator markers say their identity *is* a `DeviceId`, and
+    /// [`Created`], which says otherwise, cannot reach that method because it is not a
+    /// `SimDevice`. Not part of the public API.
+    #[doc(hidden)]
+    fn device_of(identity: &Self::Identity) -> DeviceId;
+}
 
 /// A built-in device, with no callbacks registered: from
 /// [`Avionics::for_device`].
@@ -301,12 +332,20 @@ pub enum SimOwned {}
 impl private::Sealed for SimOwned {}
 impl Ownership for SimOwned {
     #[doc(hidden)]
+    type Identity = DeviceId;
+
+    #[doc(hidden)]
     const RELEASE_CALL: Option<&'static str> = None;
 
     #[doc(hidden)]
     unsafe fn release(_handle: xplm_sys::XPLMAvionicsID) {}
 }
-impl SimDevice for SimOwned {}
+impl SimDevice for SimOwned {
+    #[doc(hidden)]
+    fn device_of(identity: &DeviceId) -> DeviceId {
+        *identity
+    }
+}
 
 /// A built-in device whose drawing we draw on, and/or whose input we intercept.
 ///
@@ -320,6 +359,9 @@ pub enum SimCustomized {}
 impl private::Sealed for SimCustomized {}
 impl Ownership for SimCustomized {
     #[doc(hidden)]
+    type Identity = DeviceId;
+
+    #[doc(hidden)]
     const RELEASE_CALL: Option<&'static str> =
         Some("avionics::Avionics (XPLMUnregisterAvionicsCallbacks)");
 
@@ -328,7 +370,12 @@ impl Ownership for SimCustomized {
         unsafe { xplm_sys::XPLMUnregisterAvionicsCallbacks(handle) };
     }
 }
-impl SimDevice for SimCustomized {}
+impl SimDevice for SimCustomized {
+    #[doc(hidden)]
+    fn device_of(identity: &DeviceId) -> DeviceId {
+        *identity
+    }
+}
 
 /// A cockpit device this plugin created, and therefore must destroy.
 ///
@@ -342,11 +389,41 @@ pub enum Created {}
 impl private::Sealed for Created {}
 impl Ownership for Created {
     #[doc(hidden)]
+    type Identity = CreatedIdentity;
+
+    #[doc(hidden)]
     const RELEASE_CALL: Option<&'static str> = Some("avionics::Avionics (XPLMDestroyAvionics)");
 
     #[doc(hidden)]
     unsafe fn release(handle: xplm_sys::XPLMAvionicsID) {
         unsafe { xplm_sys::XPLMDestroyAvionics(handle) };
+    }
+}
+
+/// What a created device is called, as this plugin chose both halves of it.
+///
+/// A built-in device has a [`DeviceId`]; a device this plugin created has these two
+/// strings instead, and X-Plane keeps them as the device's only names: `device_id` is
+/// what an aircraft's OBJ file must reference with `ATTR_cockpit_device` to give the
+/// device a screen in the 3-D cockpit, and `device_name` is what X-Plane shows the
+/// user. Use [`Avionics::device_id`] and [`Avionics::device_name`] to read them back;
+/// this type exists because [`Avionics`] stores one identity
+/// per provenance, and it is not something to construct directly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedIdentity {
+    device_id: String,
+    device_name: String,
+}
+
+impl CreatedIdentity {
+    /// The unique id string, as given to [`Avionics::create_gl`].
+    pub fn id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// The user-readable name, as given to [`Avionics::create_gl`].
+    pub fn name(&self) -> &str {
+        &self.device_name
     }
 }
 
@@ -389,16 +466,22 @@ impl ContentOf<SimOwned> for SimContent {
 
 /// A screen this plugin draws with OpenGL/`XPLMGraphics` calls.
 ///
-/// This is what [`Avionics::customize_gl`] makes a built-in device's screen: X-Plane
-/// still renders the device, and our hooks paint beneath or above that. The delegate such
-/// a handle needs is [`BuiltinDelegate`]: [`BuiltinDraw`] for the two draw passes and
-/// [`DeviceInput`] for the pointer and keyboard.
+/// Two provenances use it, with a different delegate each. On a built-in device this is
+/// what [`Avionics::customize_gl`] gives its screen - X-Plane still renders the device,
+/// and our hooks paint beneath or above it - and the delegate is a
+/// [`BuiltinDelegate`]: [`BuiltinDraw`] for the two passes, [`DeviceInput`] for input. On
+/// a device this plugin created it means the screen is ours outright, and the delegate is
+/// a [`ScreenDrawDelegate`]: [`ScreenDraw`] for the screen and bezel, [`DeviceInput`] for
+/// input.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum OpenGl {}
 
 impl private::Sealed for OpenGl {}
 impl ContentOf<SimCustomized> for OpenGl {
     type Delegate = dyn BuiltinDelegate;
+}
+impl ContentOf<Created> for OpenGl {
+    type Delegate = dyn ScreenDrawDelegate;
 }
 
 /// Content whose screen is drawn by this plugin, so asking X-Plane to re-render it
@@ -648,6 +731,83 @@ pub trait BuiltinDelegate: BuiltinDraw + DeviceInput {}
 
 impl<T: BuiltinDraw + DeviceInput> BuiltinDelegate for T {}
 
+/// The screen and bezel of a device this plugin created, and therefore draws itself.
+///
+/// Both hooks run with the device's drawing context current and in the device's 2-D
+/// drawing coordinates. X-Plane does **not** clear the screen between calls: that lets a
+/// device which changes little between frames repaint only what moved, and it means a
+/// device that does not clear or fully repaint shows the previous frame's drawing
+/// underneath its own.
+///
+/// Whether these run every frame or only when the handle says it must is a creation
+/// option ([`ScreenCreateOptions::draw_on_demand`]) rather than a capability, and
+/// [`Avionics::needs_drawing`] exists either way.
+pub trait ScreenDraw: AvionicsDelegate {
+    /// Draws the device's screen.
+    fn screen_draw(&mut self) {}
+
+    /// Draws the bezel: the part of the device's 2-D popup around the screen, which a
+    /// created device's plugin draws outright.
+    ///
+    /// `ambient_rgb` is what X-Plane suggests for tinting the bezel to the ambient light
+    /// of the virtual cockpit; using it is optional, and the three components are the
+    /// order the SDK passes them in.
+    fn bezel_draw(&mut self, _ambient_rgb: [f32; 3]) {}
+
+    /// The screen's brightness as a ratio of its maximum, 0.0 to 1.0.
+    ///
+    /// Reached only for a device created with [`BrightnessControl::Delegate`]. With the
+    /// simulator in charge this hook is never called, because X-Plane's own brightness
+    /// model is not something this crate can call into - see [`BrightnessControl`].
+    fn brightness(&mut self, input: &BrightnessInput) -> f32 {
+        input.rheo
+    }
+}
+
+/// The three readings X-Plane gives a [`ScreenDraw::brightness`] hook.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct BrightnessInput {
+    /// The instrument-brightness rheostat this device is bound to, 0.0 to 1.0. What the
+    /// pilot turns; see [`Avionics::brightness_rheo`].
+    pub rheo: f32,
+    /// What to return so the screen is readable under the current ambient light without
+    /// blinding the pilot - the answer for a device that adjusts itself like a photocell.
+    pub ambient: f32,
+    /// Ratio of nominal voltage on the bus powering the device, with the same odd
+    /// readings as [`Avionics::bus_volts_ratio`]: `0.0` is no usable power, `1.0` can mean
+    /// wired to no bus at all, and `-1` means the device is not bound to this aircraft.
+    /// Kept as the number X-Plane reports, because a brightness model multiplies it.
+    pub bus_volts_ratio: f32,
+}
+
+/// Whether a created device's screen brightness is this plugin's decision or X-Plane's.
+///
+/// This is the one callback in the module where a registration option is needed rather
+/// than "did the delegate implement the hook?": for every other callback, a null pointer
+/// and the trait's default do the same thing, but `brightnessCallback` left null means
+/// *X-Plane decides*, using a model this crate cannot call, while a defaulted trait
+/// method cannot tell "the delegate has no opinion" from "the delegate wants to answer".
+/// So the choice is made here, once, at creation.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum BrightnessControl {
+    /// Leave the callback null and let X-Plane decide from the rheostat, ambient light
+    /// and bus voltage. [`ScreenDraw::brightness`] is never called.
+    #[default]
+    Simulator,
+    /// Install the callback: [`ScreenDraw::brightness`] decides.
+    Delegate,
+}
+
+/// The delegate of a created, plugin-drawn device: its drawing and its input.
+///
+/// Blanket-implemented, so there is nothing to write for it - implement [`ScreenDraw`]
+/// and [`DeviceInput`] and this comes with them. Like [`BuiltinDelegate`] it exists
+/// because a `dyn` type may name only one principal trait, and because it states what a
+/// created device's constructor requires.
+pub trait ScreenDrawDelegate: ScreenDraw + DeviceInput {}
+
+impl<T: ScreenDraw + DeviceInput> ScreenDrawDelegate for T {}
+
 /// Which built-in device to customize, and which of X-Plane's two draw passes to join.
 ///
 /// Only the passes are asked for, because only they are optional. A customization
@@ -663,6 +823,75 @@ pub struct CustomizeOptions {
     pub draw_before: bool,
     /// Receive [`BuiltinDraw::after_draw`], drawing on top of X-Plane's rendering.
     pub draw_after: bool,
+}
+
+/// A created device's shape: how big its screen and bezel are, and where the screen
+/// sits inside the popup.
+///
+/// These are the sizes of the *device*, not of its popup window on screen - that is
+/// [`Avionics::set_geometry`], which a created device has like any other.
+#[derive(Debug, Copy, Clone)]
+pub struct DeviceGeometry {
+    /// The screen's size, in pixels. X-Plane's framebuffer for the device is this big,
+    /// and [`ScreenDraw::screen_draw`] draws into it.
+    pub screen: Size<i32>,
+    /// The size of the bezel around the screen for a 2-D popup, i.e. the part
+    /// [`ScreenDraw::bezel_draw`] paints.
+    pub bezel: Size<i32>,
+    /// Where the screen sits inside the bezel of a 2-D popup.
+    pub screen_offset: Point<i32>,
+}
+
+/// A zero-by-zero device with the screen at the origin, i.e. nothing filled in. It is a
+/// starting point for a struct literal, not a description of a device: `create_gl` refuses
+/// it. Hand-written rather than derived because neither [`Point`] nor [`Size`] derives
+/// `Default`.
+impl Default for DeviceGeometry {
+    fn default() -> Self {
+        DeviceGeometry {
+            screen: Size::from_wh(0, 0),
+            bezel: Size::from_wh(0, 0),
+            screen_offset: Point::from_xy(0, 0),
+        }
+    }
+}
+
+/// Everything a created device needs besides its delegate.
+///
+/// One struct for both plugin-drawn contents, because they differ only in which
+/// constructor is called and which drawing calls the delegate makes inside
+/// [`ScreenDraw::screen_draw`]: moving a device from the OpenGL bridge to the 4.4
+/// panel-graphics toolkit is a change here and in the drawing code, not a rewrite.
+///
+/// `Default` is a device with no size and no id, which
+/// [`Avionics::create_gl`] refuses; it is there so a call site can write the fields it
+/// cares about and `..ScreenCreateOptions::default()` the rest - including the 4.4-only
+/// ones, which is what lets one example compile on every matrix rung.
+#[derive(Debug, Clone, Default)]
+pub struct ScreenCreateOptions {
+    /// The device's screen and bezel sizes.
+    pub geometry: DeviceGeometry,
+    /// `false`: X-Plane asks for [`ScreenDraw::screen_draw`] every frame. `true`: only
+    /// after [`Avionics::needs_drawing`], which then becomes the only way this device's
+    /// screen ever refreshes.
+    pub draw_on_demand: bool,
+    /// Whether this plugin or X-Plane decides the screen's brightness. See
+    /// [`BrightnessControl`]; there is no third answer.
+    pub brightness: BrightnessControl,
+    /// This device's unique id string: what an aircraft's OBJ file references with
+    /// `ATTR_cockpit_device` to give the device a place in the 3-D cockpit.
+    ///
+    /// The device is unusable in a virtual cockpit if this does not match, and X-Plane
+    /// says nothing when it does not, so [`Avionics::create_gl`] checks it before the
+    /// call: at most 64 bytes, non-empty, no whitespace, and no two devices of one plugin
+    /// sharing it.
+    pub device_id: String,
+    /// A user-readable name for the device, for X-Plane's own dialogs.
+    pub device_name: String,
+    /// Draw the popup's chrome - its close and pop-out buttons - outside the bezel
+    /// instead of letting them take pixels from it.
+    #[cfg(feature = "xplm440")]
+    pub window_with_chrome: bool,
 }
 
 /// What can go wrong getting a handle.
@@ -684,6 +913,17 @@ pub enum Error {
     /// is running in - not a problem with the call.
     #[error("device {0:?} is already customized by this plugin")]
     AlreadyCustomized(DeviceId),
+    /// A created device's id string was refused before the call, for one of the reasons
+    /// X-Plane requires but does not enforce: the `{0}` half says which.
+    ///
+    /// Refusing here is the point: X-Plane accepts any string, and an id that is empty,
+    /// over-long or contains whitespace gives the plugin a device no aircraft can find,
+    /// which surfaces as a black screen rather than as an error.
+    #[error("invalid device id: {0}")]
+    InvalidDeviceId(&'static str),
+    /// A string X-Plane takes as a C string contained a NUL byte.
+    #[error(transparent)]
+    Nul(#[from] std::ffi::NulError),
 }
 
 /// A cockpit device: one of X-Plane's built-ins, or one you created.
@@ -737,10 +977,9 @@ pub struct Avionics<O: Ownership, C: ContentOf<O>> {
     /// outliving the unregistration in `Drop` (fields drop after the `Drop` body, which
     /// is what keeps the `refcon` valid until X-Plane has the callbacks back).
     _delegate: Box<C::Delegate>,
-    /// The built-in device this handle is for. Only the two simulator provenances
-    /// can exist today; a created device is named by the id string it was given
-    /// instead, and carries that when its constructors land.
-    device: DeviceId,
+    /// Which device this handle is for, named the way this provenance names devices:
+    /// a [`DeviceId`] for the two simulator markers, a [`CreatedIdentity`] for ours.
+    identity: O::Identity,
     /// Debug-build guard for the main-thread rule; see `internal::SameThread`.
     created_on: SameThread,
     _content: PhantomData<fn() -> C>,
@@ -941,9 +1180,77 @@ impl<O: SimDevice, C: ContentOf<O>> Avionics<O, C> {
     /// Which built-in device this handle is for.
     ///
     /// This is the id the handle was created from - the SDK's `XPLMDeviceID`, not
-    /// anything about the current aircraft's panel.
+    /// anything about the current aircraft's panel. A device this plugin created has no
+    /// `DeviceId`; it is named by [`Avionics::device_id`] and [`Avionics::device_name`]
+    /// instead.
+    ///
+    /// ```compile_fail
+    /// // A created device is not one of X-Plane's enumeration, so there is no id to
+    /// // report - and no way to ask, rather than a method that would have to panic.
+    /// fn _no_numeric_id(
+    ///     device: &xplm::avionics::Avionics<xplm::avionics::Created, xplm::avionics::OpenGl>,
+    /// ) {
+    ///     let _ = device.device();
+    /// }
+    /// ```
     pub fn device(&self) -> DeviceId {
-        self.device
+        O::device_of(&self.identity)
+    }
+}
+
+impl<C: ContentOf<Created>> Avionics<Created, C> {
+    /// The id string this created device is registered under.
+    ///
+    /// This is what an aircraft's OBJ file must give an `ATTR_cockpit_device` polygon for
+    /// device to appear in that aircraft's 3-D cockpit, and it is unique to this
+    /// device among this plugin's.
+    ///
+    /// ```compile_fail
+    /// // The two naming schemes follow the provenance: a built-in device has a
+    /// // `DeviceId`, and never a string this plugin chose.
+    /// fn _no_strings(
+    ///     device: &xplm::avionics::Avionics<xplm::avionics::SimOwned, xplm::avionics::SimContent>,
+    /// ) {
+    ///     let _ = device.device_id();
+    /// }
+    /// ```
+    pub fn device_id(&self) -> &str {
+        self.identity.id()
+    }
+
+    /// The user-readable name this created device was given, for X-Plane's own dialogs.
+    pub fn device_name(&self) -> &str {
+        self.identity.name()
+    }
+}
+
+impl<C: ContentOf<Created> + PluginDrawn> Avionics<Created, C> {
+    /// Tells X-Plane this device's screen needs repainting.
+    ///
+    /// For a device created with [`ScreenCreateOptions::draw_on_demand`] this is what
+    /// makes [`ScreenDraw::screen_draw`] run: X-Plane calls it before drawing the next
+    /// simulator frame. For a device that is already redrawn every frame it does nothing,
+    /// which the SDK documents, so a plugin may call it unconditionally rather than
+    /// remembering how its device was created.
+    ///
+    /// This is the way to repaint *from* a dataref callback or a flight loop: an
+    /// on-demand device that is never told is a device whose screen never changes.
+    ///
+    /// ```compile_fail
+    /// // Asking X-Plane to repaint a screen this plugin does not own is not a thing, so
+    /// // the method is not there to call - not even on a handle that draws *around* the
+    /// // device's own rendering.
+    /// fn _no_refresh(
+    ///     device: &xplm::avionics::Avionics<
+    ///         xplm::avionics::SimCustomized,
+    ///         xplm::avionics::OpenGl,
+    ///     >,
+    /// ) {
+    ///     device.needs_drawing();
+    /// }
+    /// ```
+    pub fn needs_drawing(&self) {
+        unsafe { xplm_sys::XPLMAvionicsNeedsDrawing(self.handle) };
     }
 }
 
@@ -979,7 +1286,7 @@ impl Avionics<SimOwned, SimContent> {
         Ok(Avionics {
             handle,
             _delegate: Box::new(NoDelegate),
-            device,
+            identity: device,
             created_on: SameThread::capture(),
             _content: PhantomData,
         })
@@ -1090,11 +1397,277 @@ impl Avionics<SimCustomized, OpenGl> {
         Ok(Avionics {
             handle,
             _delegate: delegate,
-            device: options.device,
+            identity: options.device,
             created_on: SameThread::capture(),
             _content: PhantomData,
         })
     }
+}
+
+impl Avionics<Created, OpenGl> {
+    /// Creates a cockpit device whose screen this plugin draws with OpenGL.
+    ///
+    /// This device is ours rather than X-Plane's: the simulator allocates its screen and
+    /// calls [`ScreenDraw::screen_draw`] to fill it. No aircraft can use it until that
+    /// aircraft's OBJ file references [`ScreenCreateOptions::device_id`] with
+    /// `ATTR_cockpit_device`, and the SDK says order does not matter - a device created
+    /// before such an aircraft is loaded gets mapped into it retroactively.
+    ///
+    /// It is also the one provenance that destroys something. Releasing this handle calls
+    /// `XPLMDestroyAvionics`, which deallocates the screen and clears the device's object
+    /// bindings, and there is no way to keep a created device alive past its handle. The
+    /// SDK requires destruction before the plugin is unloaded, so `Drop` always does it.
+    ///
+    /// ```no_run
+    /// use xplm::avionics::{
+    ///     BrightnessControl, DeviceGeometry, DeviceInput, ScreenCreateOptions, ScreenDraw,
+    /// };
+    /// use xplm::avionics::Avionics;
+    /// use xplm::geometry::{Point, Size};
+    ///
+    /// /// A standby attitude indicator, drawn in the device's own 200x150 canvas.
+    /// #[derive(Default)]
+    /// struct Gauge;
+    ///
+    /// impl ScreenDraw for Gauge {
+    ///     fn screen_draw(&mut self) {
+    ///         // The context is current and in panel coordinates. X-Plane leaves the
+    ///         // previous frame here, so clear it when the whole readout changes.
+    ///     }
+    /// }
+    ///
+    /// impl DeviceInput for Gauge {}
+    ///
+    /// # fn start() -> Result<(), xplm::avionics::Error> {
+    /// let adi = Avionics::create_gl(
+    ///     &ScreenCreateOptions {
+    ///         geometry: DeviceGeometry {
+    ///             screen: Size::from_wh(200, 150),
+    ///             bezel: Size::from_wh(240, 190),
+    ///             screen_offset: Point::from_xy(20, 20),
+    ///         },
+    ///         // Repaint only when the attitude changes, not every frame.
+    ///         draw_on_demand: true,
+    ///         brightness: BrightnessControl::Delegate,
+    ///         device_id: "com.example.standby_adi".to_string(),
+    ///         device_name: "Standby ADI".to_string(),
+    ///         ..ScreenCreateOptions::default()
+    ///     },
+    ///     Gauge,
+    /// )?;
+    /// adi.set_popup_visible(true);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// // A delegate that draws *around* one of X-Plane's devices cannot draw a device of
+    /// // this plugin's own: different callback families, and the constructor says so at
+    /// // the call rather than showing a blank screen on the first frame.
+    /// #[derive(Default)]
+    /// struct BuiltInOnly;
+    ///
+    /// impl xplm::avionics::BuiltinDraw for BuiltInOnly {}
+    /// impl xplm::avionics::DeviceInput for BuiltInOnly {}
+    ///
+    /// let _ = xplm::avionics::Avionics::create_gl(
+    ///     &xplm::avionics::ScreenCreateOptions {
+    ///         device_id: "com.example.gauge".to_string(),
+    ///         ..Default::default()
+    ///     },
+    ///     BuiltInOnly,
+    /// );
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidDeviceId`] if `options.device_id` breaks one of X-Plane's rules for
+    /// it, before anything is created. [`Error::CreateFailed`] if X-Plane refused the
+    /// request, which the SDK does not explain further; a bad `structSize` from a plugin
+    /// built for a newer SDK than the host is the only other documented cause, and this
+    /// crate always sends the size it was compiled against.
+    pub fn create_gl<D: ScreenDrawDelegate>(
+        options: &ScreenCreateOptions,
+        delegate: D,
+    ) -> Result<Self, Error> {
+        check_device_id(&options.device_id)?;
+        // X-Plane copies both strings during the call, so they live in this frame - the
+        // struct holds pointers, not text.
+        let device_id = CString::new(options.device_id.as_str())?;
+        let device_name = CString::new(options.device_name.as_str())?;
+
+        let mut boxed = Box::new(delegate);
+        // As in `customize_gl`: the `refcon` is the delegate's own allocation, which the
+        // box keeps fixed while the `Avionics` value moves, and `Box<dyn ...>` widens the
+        // pointer without moving what it points at.
+        let delegate_ptr: *mut D = &mut *boxed;
+        let delegate: Box<dyn ScreenDrawDelegate> = boxed;
+        let refcon = delegate_ptr.cast::<c_void>();
+
+        let mut params = create_params::<D>(options, &device_id, &device_name, refcon);
+        let handle = unsafe { xplm_sys::XPLMCreateAvionicsEx(&mut params) };
+        if handle.is_null() {
+            // Nothing was created, and the delegate is dropped here.
+            return Err(Error::CreateFailed);
+        }
+
+        Ok(Avionics {
+            handle,
+            _delegate: delegate,
+            identity: CreatedIdentity {
+                device_id: options.device_id.clone(),
+                device_name: options.device_name.clone(),
+            },
+            created_on: SameThread::capture(),
+            _content: PhantomData,
+        })
+    }
+}
+
+/// The longest device id X-Plane documents.
+const MAX_DEVICE_ID_BYTES: usize = 64;
+
+/// Checks a created device's id string against what X-Plane requires of it.
+///
+/// The header states the rules and enforces none: it copies whatever it is given, and an
+/// id that cannot match an `ATTR_cockpit_device` polygon leaves the plugin holding a
+/// device no cockpit can show - a black screen rather than an error. So the rules are
+/// checked here instead, and the reason says which one failed.
+fn check_device_id(id: &str) -> Result<(), Error> {
+    if id.is_empty() {
+        return Err(Error::InvalidDeviceId("must not be empty"));
+    }
+    // Bytes rather than characters, because bytes are what the C string X-Plane copies is
+    // measured in, and an `ATTR_cockpit_device` match is byte-for-byte anyway.
+    if id.len() > MAX_DEVICE_ID_BYTES {
+        return Err(Error::InvalidDeviceId("must be at most 64 bytes"));
+    }
+    if id.chars().any(char::is_whitespace) {
+        return Err(Error::InvalidDeviceId("must not contain whitespace"));
+    }
+    if id.contains('\0') {
+        // Reported here rather than by the `CString` conversion further down, so that a
+        // NUL says "bad device id" like every other rule does.
+        return Err(Error::InvalidDeviceId("must not contain a NUL byte"));
+    }
+    Ok(())
+}
+
+/// Fills the SDK's creation struct for one plugin-drawn device.
+///
+/// Like [`customize_params`]: generic in the delegate type, because that is the only way
+/// the callbacks it installs can find the delegate, and split out so the struct - sizes,
+/// which slots are filled, what the identity strings point at - is testable without a
+/// simulator. The two strings are passed as `CString`s the caller keeps alive across the
+/// SDK call.
+fn create_params<D: ScreenDrawDelegate>(
+    options: &ScreenCreateOptions,
+    device_id: &CString,
+    device_name: &CString,
+    refcon: *mut c_void,
+) -> xplm_sys::XPLMCreateAvionics_t {
+    let (screen_width, screen_height) = options.geometry.screen.into_wh();
+    let (bezel_width, bezel_height) = options.geometry.bezel.into_wh();
+    xplm_sys::XPLMCreateAvionics_t {
+        structSize: mem::size_of::<xplm_sys::XPLMCreateAvionics_t>() as c_int,
+        screenWidth: screen_width,
+        screenHeight: screen_height,
+        bezelWidth: bezel_width,
+        bezelHeight: bezel_height,
+        screenOffsetX: options.geometry.screen_offset.x(),
+        screenOffsetY: options.geometry.screen_offset.y(),
+        drawOnDemand: c_int::from(options.draw_on_demand),
+        // The screen and bezel of a created device are ours outright, so both draw slots
+        // are always filled: a null here would leave that part of the popup undrawn,
+        // which is not a default X-Plane has.
+        drawCallback: Some(screen_draw_hook::<D>),
+        bezelDrawCallback: Some(bezel_draw_hook::<D>),
+        // The same nine input callbacks as a customization, and for the same reason: the
+        // delegate can answer them all, and each hook's default is the null slot's answer.
+        bezelClickCallback: Some(bezel_mouse_hook::<D>),
+        bezelRightClickCallback: Some(bezel_right_mouse_hook::<D>),
+        bezelScrollCallback: Some(bezel_scroll_hook::<D>),
+        bezelCursorCallback: Some(bezel_cursor_hook::<D>),
+        screenTouchCallback: Some(screen_mouse_hook::<D>),
+        screenRightTouchCallback: Some(screen_right_mouse_hook::<D>),
+        screenScrollCallback: Some(screen_scroll_hook::<D>),
+        screenCursorCallback: Some(screen_cursor_hook::<D>),
+        keyboardCallback: Some(keyboard_hook::<D>),
+        // The one slot where a null is not the same as doing nothing: it means "X-Plane's
+        // own brightness model", which this crate cannot call. Hence the option.
+        brightnessCallback: match options.brightness {
+            BrightnessControl::Simulator => None,
+            BrightnessControl::Delegate => Some(brightness_hook::<D>),
+        },
+        deviceID: device_id.as_ptr(),
+        deviceName: device_name.as_ptr(),
+        refcon,
+        // The OpenGL bridge: `create_gl` is the OpenGL constructor.
+        #[cfg(feature = "xplm440")]
+        contentType: xplm_sys::xplm_WindowContentTypeOpenGL as _,
+        #[cfg(feature = "xplm440")]
+        windowWithChrome: c_int::from(options.window_with_chrome),
+        // Browser callbacks: a browser device is a different constructor (step 6), and
+        // X-Plane ignores these for OpenGL content.
+        #[cfg(feature = "xplm440")]
+        browserLoadFinishedFunc: None,
+        #[cfg(feature = "xplm440")]
+        browserLoadErrorFunc: None,
+    }
+}
+
+/// The screen of a device this plugin created.
+///
+/// # Safety
+///
+/// Called only by X-Plane, on the main thread, with the `refcon` this module registered.
+unsafe extern "C" fn screen_draw_hook<D: ScreenDraw>(refcon: *mut c_void) {
+    let Some(delegate) = (unsafe { delegate_mut::<D>("screen_draw", refcon) }) else {
+        return;
+    };
+    delegate.screen_draw();
+}
+
+/// The bezel of a device this plugin created, with X-Plane's suggested ambient tint.
+///
+/// # Safety
+///
+/// Called only by X-Plane, on the main thread, with the arguments and `refcon` this
+/// module registered.
+unsafe extern "C" fn bezel_draw_hook<D: ScreenDraw>(
+    ambient_r: f32,
+    ambient_g: f32,
+    ambient_b: f32,
+    refcon: *mut c_void,
+) {
+    let Some(delegate) = (unsafe { delegate_mut::<D>("bezel_draw", refcon) }) else {
+        return;
+    };
+    delegate.bezel_draw([ambient_r, ambient_g, ambient_b]);
+}
+
+/// The brightness of a device this plugin created, as a ratio of the screen's maximum.
+///
+/// # Safety
+///
+/// Called only by X-Plane, on the main thread, with the arguments and `refcon` this
+/// module registered.
+unsafe extern "C" fn brightness_hook<D: ScreenDraw>(
+    rheo: f32,
+    ambient: f32,
+    bus_volts_ratio: f32,
+    refcon: *mut c_void,
+) -> f32 {
+    let Some(delegate) = (unsafe { delegate_mut::<D>("brightness", refcon) }) else {
+        // No delegate to ask, and the one answer that cannot leave a screen dark is what
+        // the simulator would have used for the rheostat on its own.
+        return rheo;
+    };
+    delegate.brightness(&BrightnessInput {
+        rheo,
+        ambient,
+        bus_volts_ratio,
+    })
 }
 
 /// The SDK's before/after avionics draw callback, i.e. what one of its registration
@@ -1479,7 +2052,7 @@ impl<O: Ownership, C: ContentOf<O>> fmt::Debug for Avionics<O, C> {
         f.debug_struct("Avionics")
             .field("provenance", &std::any::type_name::<O>())
             .field("content", &std::any::type_name::<C>())
-            .field("device", &self.device)
+            .field("identity", &self.identity)
             .field("handle", &self.handle)
             .finish()
     }

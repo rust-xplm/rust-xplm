@@ -135,6 +135,52 @@ impl<N> From<(N, N)> for Point<N> {
     }
 }
 
+/// A 2-dimensional size: a width and a height, with no position.
+///
+/// [`Point`] answers "where" and this answers "how big", and X-Plane's APIs are
+/// consistent about the difference: a popup's bounds are a [`Rect`], while a cockpit
+/// device's screen and bezel are specified as width and height with their position
+/// given separately.
+#[derive(Debug, Copy, Clone)]
+pub struct Size<N> {
+    /// The width
+    width: N,
+    /// The height
+    height: N,
+}
+
+impl<N> Size<N> {
+    /// Creates a size from a width and a height
+    pub fn from_wh(width: N, height: N) -> Self {
+        Size { width, height }
+    }
+    pub fn set_width(&mut self, width: N) {
+        self.width = width;
+    }
+    pub fn set_height(&mut self, height: N) {
+        self.height = height;
+    }
+    pub fn into_wh(self) -> (N, N) {
+        (self.width, self.height)
+    }
+}
+
+impl<N: Clone> Size<N> {
+    pub fn width(&self) -> N {
+        self.width.clone()
+    }
+    pub fn height(&self) -> N {
+        self.height.clone()
+    }
+}
+
+impl<N> From<(N, N)> for Size<N> {
+    /// Converts a (width, height) pair into a size
+    fn from((width, height): (N, N)) -> Self {
+        Size::from_wh(width, height)
+    }
+}
+
 /// A 3-dimensional vector: a position, offset, direction or velocity in 3-D.
 ///
 /// Unlike [`Rect`] and [`Point`], which are 2-D window geometry in pixels, this

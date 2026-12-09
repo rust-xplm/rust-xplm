@@ -45,6 +45,7 @@
 //! delegates and constructors.
 
 use super::*;
+use std::ffi::CStr;
 use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -89,6 +90,8 @@ static LAST_GEOMETRY: Mutex<Option<[i32; 4]>> = Mutex::new(None);
 static LAST_GEOMETRY_OS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
 /// One `XPLMCustomizeAvionics_t`, as the registration stub saw it.
 static LAST_CUSTOMIZE: Mutex<Option<CustomizeCall>> = Mutex::new(None);
+/// One `XPLMCreateAvionics_t`, as the creation stub saw it.
+static LAST_CREATE: Mutex<Option<CreateCall>> = Mutex::new(None);
 /// Which delegate's draw hooks ran, as `"<delegate>:<pass>:<device>"`.
 static DRAW_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Which delegate's input hooks ran, as `"<delegate>:<hook>:<what was delivered>"`.
@@ -175,6 +178,68 @@ impl InputSlot {
             InputSlot::Cursor(_) => xplm_sys::xplm_CursorDefault as i32,
             _ => 0,
         }
+    }
+}
+
+/// The screen draw slot of a created device, as X-Plane receives it.
+type ScreenDrawFn = Option<unsafe extern "C" fn(*mut c_void)>;
+/// The bezel draw slot, with the ambient tint X-Plane suggests.
+type BezelDrawFn = Option<unsafe extern "C" fn(f32, f32, f32, *mut c_void)>;
+/// The brightness slot - the one a created device may leave null on purpose.
+type BrightnessFn = Option<unsafe extern "C" fn(f32, f32, f32, *mut c_void) -> f32>;
+
+/// One `XPLMCreateAvionics_t`, as the creation stub saw it.
+///
+/// The two identity strings are copied out: they point into `CString`s the caller drops
+/// when `create_gl` returns, so recording the pointers would record dangling memory by
+/// the time a test looks at them.
+#[derive(Clone)]
+struct CreateCall {
+    struct_size: c_int,
+    screen: (c_int, c_int),
+    bezel: (c_int, c_int),
+    screen_offset: (c_int, c_int),
+    draw_on_demand: c_int,
+    screen_draw: ScreenDrawFn,
+    bezel_draw: BezelDrawFn,
+    brightness: BrightnessFn,
+    bezel_click: MouseFn,
+    bezel_right_click: MouseFn,
+    bezel_scroll: WheelFn,
+    bezel_cursor: CursorFn,
+    screen_touch: MouseFn,
+    screen_right_touch: MouseFn,
+    screen_scroll: WheelFn,
+    screen_cursor: CursorFn,
+    keyboard: KeyboardFn,
+    device_id: String,
+    device_name: String,
+    refcon: usize,
+    #[cfg(feature = "xplm440")]
+    content_type: xplm_sys::XPLMWindowContentType,
+    #[cfg(feature = "xplm440")]
+    window_with_chrome: c_int,
+}
+
+impl CreateCall {
+    /// How many of the SDK's nine input slots were non-null. The per-slot assertions
+    /// belong to the customization tests, which drive them; here what matters is that a
+    /// created device gets the same nine trampolines.
+    fn filled_input_slots(&self) -> usize {
+        [
+            self.bezel_click.is_some(),
+            self.bezel_right_click.is_some(),
+            self.bezel_scroll.is_some(),
+            self.bezel_cursor.is_some(),
+            self.screen_touch.is_some(),
+            self.screen_right_touch.is_some(),
+            self.screen_scroll.is_some(),
+            self.screen_cursor.is_some(),
+            self.keyboard.is_some(),
+        ]
+        .iter()
+        .filter(|filled| **filled)
+        .count()
     }
 }
 
@@ -297,12 +362,57 @@ fn reset() {
     *record(&LAST_GEOMETRY) = None;
     *record(&LAST_GEOMETRY_OS) = None;
     *record(&LAST_CUSTOMIZE) = None;
+    *record(&LAST_CREATE) = None;
     record(&DRAW_EVENTS).clear();
     record(&INPUT_EVENTS).clear();
     SCRIPT_BOUND.store(0, Ordering::SeqCst);
     SCRIPT_POPUP_VISIBLE.store(0, Ordering::SeqCst);
     SCRIPT_POPPED_OUT.store(0, Ordering::SeqCst);
     SCRIPT_HAS_FOCUS.store(0, Ordering::SeqCst);
+}
+
+/// Moves `value` onto another thread and drops it there, returning the panic message the
+/// same-thread guard produced.
+///
+/// `#[should_panic]` inspects the test thread and would pass silently on a panic elsewhere,
+/// so the capture is explicit. The boxing and the `Send` wrapper stand in for the real
+/// mistake the guard exists for: a `!Send` handle stashed behind `unsafe` (in a `static`, in
+/// a leaked box) and released wherever a callback happened to arrive.
+#[cfg(debug_assertions)]
+fn drop_on_another_thread<T: 'static>(value: T) -> String {
+    struct SendPtr<T>(*mut T);
+    // SAFETY: a test-only stand-in for that pattern; the value is dropped exactly once, in
+    // the spawned thread.
+    unsafe impl<T> Send for SendPtr<T> {}
+    // Taken through a method, not `raw.0`: a field path in the closure body would capture
+    // the `!Send` raw pointer itself instead of the wrapper.
+    impl<T> SendPtr<T> {
+        fn into_raw(self) -> *mut T {
+            self.0
+        }
+    }
+
+    let raw = SendPtr(Box::into_raw(Box::new(value)));
+    std::thread::spawn(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(raw.into_raw()) });
+        }))
+        .err()
+        .map(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_string())
+                })
+                .unwrap_or_default()
+        })
+        .expect("the guard must panic on the spawned thread")
+    })
+    .join()
+    .expect("the guard must panic, not abort the process")
 }
 
 /// A handle for the pilot's MCDU, with the SDK stubs scripted to hand out a distinct
@@ -352,6 +462,60 @@ pub unsafe extern "C" fn XPLMRegisterAvionicsCallbacksEx(
     scripted
         .map(|address| address as *mut c_void)
         .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMCreateAvionicsEx(
+    in_params: *mut xplm_sys::XPLMCreateAvionics_t,
+) -> xplm_sys::XPLMAvionicsID {
+    record(&CALLS).push("XPLMCreateAvionicsEx");
+    let params = unsafe { &*in_params };
+    // Both strings are copied here for the reason in `CreateCall`; a null would be this
+    // crate's bug, and is recorded as text no valid id could be rather than dereferenced.
+    let string_of = |pointer: *const c_char| {
+        if pointer.is_null() {
+            "<null>".to_string()
+        } else {
+            unsafe { CStr::from_ptr(pointer) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    *record(&LAST_CREATE) = Some(CreateCall {
+        struct_size: params.structSize,
+        screen: (params.screenWidth, params.screenHeight),
+        bezel: (params.bezelWidth, params.bezelHeight),
+        screen_offset: (params.screenOffsetX, params.screenOffsetY),
+        draw_on_demand: params.drawOnDemand,
+        screen_draw: params.drawCallback,
+        bezel_draw: params.bezelDrawCallback,
+        brightness: params.brightnessCallback,
+        bezel_click: params.bezelClickCallback,
+        bezel_right_click: params.bezelRightClickCallback,
+        bezel_scroll: params.bezelScrollCallback,
+        bezel_cursor: params.bezelCursorCallback,
+        screen_touch: params.screenTouchCallback,
+        screen_right_touch: params.screenRightTouchCallback,
+        screen_scroll: params.screenScrollCallback,
+        screen_cursor: params.screenCursorCallback,
+        keyboard: params.keyboardCallback,
+        device_id: string_of(params.deviceID),
+        device_name: string_of(params.deviceName),
+        refcon: params.refcon as usize,
+        #[cfg(feature = "xplm440")]
+        content_type: params.contentType,
+        #[cfg(feature = "xplm440")]
+        window_with_chrome: params.windowWithChrome,
+    });
+    let scripted = *record(&SCRIPT_HANDLE);
+    scripted
+        .map(|address| address as *mut c_void)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMAvionicsNeedsDrawing(in_handle: xplm_sys::XPLMAvionicsID) {
+    saw("XPLMAvionicsNeedsDrawing", in_handle);
 }
 
 #[no_mangle]
@@ -886,6 +1050,15 @@ impl BuiltinDraw for Recorder {
 // `a_delegate_that_overrides_no_input_gives_x_plane_its_own_answer` is about this impl.
 impl DeviceInput for Recorder {}
 
+/// A delegate whose hooks are all the trait defaults, so the defaults' answers - the
+/// rheostat for brightness, nothing at all for drawing - are what a test sees.
+#[derive(Default)]
+struct BlankCanvas;
+
+impl ScreenDraw for BlankCanvas {}
+
+impl DeviceInput for BlankCanvas {}
+
 /// Customizes `device` with `recorder`, with the stubs scripted to accept the
 /// registration.
 fn customize_with(
@@ -1227,14 +1400,39 @@ fn at(position: Point<i32>) -> String {
     format!("({},{})", position.x(), position.y())
 }
 
-/// A delegate that records every input hook X-Plane reaches and answers from a script, so
-/// both halves of a callback can be asserted: what it was given, and what it sent back.
-/// Its draw hooks are the trait defaults, which makes it the mirror image of `Recorder`.
+/// A delegate that records every hook X-Plane reaches and answers from a script, so both
+/// halves of a callback can be asserted: what it was given, and what it sent back.
+///
+/// It implements both delegate families - `BuiltinDelegate` and `ScreenDrawDelegate` - so
+/// the same recording delegate can be driven on a customized and on a created handle, and
+/// its `BuiltinDraw` hooks are the trait defaults.
 #[derive(Default)]
 struct Listener {
     name: &'static str,
     answer: EventDisposition,
     pointer: Cursor,
+    ratio: f32,
+}
+
+impl ScreenDraw for Listener {
+    fn screen_draw(&mut self) {
+        record(&DRAW_EVENTS).push(format!("{}:screen", self.name));
+    }
+
+    fn bezel_draw(&mut self, ambient: [f32; 3]) {
+        record(&DRAW_EVENTS).push(format!(
+            "{}:bezel:{}/{}/{}",
+            self.name, ambient[0], ambient[1], ambient[2]
+        ));
+    }
+
+    fn brightness(&mut self, input: &BrightnessInput) -> f32 {
+        record(&DRAW_EVENTS).push(format!(
+            "{}:brightness:{}/{}/{}",
+            self.name, input.rheo, input.ambient, input.bus_volts_ratio
+        ));
+        self.ratio
+    }
 }
 
 impl BuiltinDraw for Listener {}
@@ -1343,6 +1541,7 @@ fn listening_with(
             name,
             answer,
             pointer,
+            ..Listener::default()
         },
     )
     .expect("stubbed registration should be accepted")
@@ -1744,6 +1943,427 @@ fn an_unusable_input_argument_reaches_no_delegate() {
     drop(avionics);
 }
 
+// ---- Creating a device ------------------------------------------------
+
+/// A created device's options, with only the identity interesting: 200x150 in a 240x190
+/// bezel, drawn every frame, X-Plane in charge of brightness.
+fn create_options(device_id: &str) -> ScreenCreateOptions {
+    ScreenCreateOptions {
+        geometry: DeviceGeometry {
+            screen: Size::from_wh(200, 150),
+            bezel: Size::from_wh(240, 190),
+            screen_offset: Point::from_xy(20, 20),
+        },
+        draw_on_demand: false,
+        brightness: BrightnessControl::default(),
+        device_id: device_id.to_string(),
+        device_name: format!("{device_id} panel unit"),
+        // The one field that only exists from 4.4 on, named explicitly rather than
+        // defaulted so the literal stays honest about what a device is created with.
+        #[cfg(feature = "xplm440")]
+        window_with_chrome: false,
+    }
+}
+
+/// Creates a device with the stubs scripted to accept it.
+fn created<D: ScreenDrawDelegate>(
+    options: ScreenCreateOptions,
+    delegate: D,
+) -> Avionics<Created, OpenGl> {
+    *record(&SCRIPT_HANDLE) = Some(fake_handle() as usize);
+    Avionics::create_gl(&options, delegate).expect("stubbed creation should be accepted")
+}
+
+/// A created device whose delegate records everything: draws, brightness and input.
+fn created_listening(device_id: &str, name: &'static str) -> Avionics<Created, OpenGl> {
+    created(
+        create_options(device_id),
+        Listener {
+            name,
+            ..Listener::default()
+        },
+    )
+}
+
+/// Takes the creation struct the stub recorded.
+fn captured_create() -> CreateCall {
+    record(&LAST_CREATE)
+        .take()
+        .expect("the creation stub should have recorded the struct")
+}
+
+#[test]
+fn a_created_device_fills_the_creation_struct() {
+    let _guard = serialized();
+    reset();
+    let mut options = create_options("com.example.gauge");
+    options.draw_on_demand = true;
+    #[cfg(feature = "xplm440")]
+    {
+        options.window_with_chrome = true;
+    }
+    let device = created(options, BlankCanvas);
+
+    assert_eq!(
+        calls(),
+        vec!["XPLMCreateAvionicsEx"],
+        "creating a device is exactly one call"
+    );
+    let call = captured_create();
+    assert_eq!(
+        call.struct_size,
+        mem::size_of::<xplm_sys::XPLMCreateAvionics_t>() as c_int,
+        "X-Plane reads the struct size to decide which fields exist"
+    );
+    assert_eq!(
+        call.screen,
+        (200, 150),
+        "the screen size must reach the two fields it names"
+    );
+    assert_eq!(
+        call.bezel,
+        (240, 190),
+        "the bezel size must not be mistaken for the screen's"
+    );
+    assert_eq!(
+        call.screen_offset,
+        (20, 20),
+        "where the screen sits in the bezel is its own pair of fields"
+    );
+    assert_eq!(
+        call.draw_on_demand, 1,
+        "on-demand drawing is the SDK's true"
+    );
+    assert_eq!(
+        call.device_id, "com.example.gauge",
+        "the id is what an aircraft's OBJ file has to match, so it must arrive verbatim"
+    );
+    assert_eq!(
+        call.device_name, "com.example.gauge panel unit",
+        "and so must the name shown to the user"
+    );
+    assert!(
+        call.screen_draw.is_some() && call.bezel_draw.is_some(),
+        "a created device's screen and bezel are this plugin's to draw, so neither slot may be null"
+    );
+    assert_eq!(
+        call.filled_input_slots(),
+        9,
+        "a created device answers the same nine input callbacks a customization does"
+    );
+    assert_ne!(
+        call.refcon, 0,
+        "a callback that cannot find its delegate is worse than no callback"
+    );
+    #[cfg(feature = "xplm440")]
+    {
+        assert_eq!(
+            call.content_type,
+            xplm_sys::xplm_WindowContentTypeOpenGL as xplm_sys::XPLMWindowContentType,
+            "create_gl is the OpenGL constructor"
+        );
+        assert_eq!(
+            call.window_with_chrome, 1,
+            "windowWithChrome is the SDK's true"
+        );
+    }
+    // Whatever handle X-Plane handed back is the one the value carries, and the one every
+    // later call - including the destroy - will name.
+    let address = unsafe { device.handle() };
+    assert!(
+        !address.is_null(),
+        "a created handle's pointer is X-Plane's, not ours"
+    );
+    drop(device);
+
+    // The other setting of both flags, so a default is seen to be a choice.
+    let every_frame = created(create_options("com.example.every_frame"), BlankCanvas);
+    let call = captured_create();
+    assert_eq!(
+        call.draw_on_demand, 0,
+        "a device that is not on demand is redrawn every frame"
+    );
+    #[cfg(feature = "xplm440")]
+    assert_eq!(
+        call.window_with_chrome, 0,
+        "the default keeps the chrome inside the bezel"
+    );
+    drop(every_frame);
+}
+
+#[test]
+fn brightness_is_the_one_slot_where_null_is_not_the_default() {
+    let _guard = serialized();
+    reset();
+
+    // X-Plane's own brightness model is not something this crate can call, so "the
+    // simulator decides" has to be the null callback rather than a callback that answers
+    // with something of ours.
+    let simulator = created(
+        ScreenCreateOptions {
+            brightness: BrightnessControl::Simulator,
+            ..create_options("com.example.simulator")
+        },
+        Listener {
+            name: "probe",
+            ratio: 0.25,
+            ..Listener::default()
+        },
+    );
+    let call = captured_create();
+    assert!(
+        call.brightness.is_none(),
+        "with the simulator in charge no brightness callback may be installed"
+    );
+    drop(simulator);
+
+    let ours = created(
+        ScreenCreateOptions {
+            brightness: BrightnessControl::Delegate,
+            ..create_options("com.example.delegate")
+        },
+        Listener {
+            name: "probe",
+            ratio: 0.25,
+            ..Listener::default()
+        },
+    );
+    let call = captured_create();
+    assert!(
+        call.brightness.is_some(),
+        "with the delegate in charge the slot must hold the trampoline"
+    );
+    drop(ours);
+}
+
+#[test]
+fn the_brightness_hook_hands_over_all_three_readings() {
+    let _guard = serialized();
+    reset();
+    let device = created(
+        ScreenCreateOptions {
+            brightness: BrightnessControl::Delegate,
+            ..create_options("com.example.readings")
+        },
+        Listener {
+            name: "probe",
+            ratio: 0.25,
+            ..Listener::default()
+        },
+    );
+    let call = captured_create();
+    let brightness = call.brightness.expect("the delegate controls brightness");
+
+    // The bus ratio arrives as X-Plane measures it, including the -1 that means "not
+    // bound", because a brightness model multiplies these three.
+    let answer = unsafe { brightness(0.5, 0.125, -1.0, call.refcon as *mut c_void) };
+    assert_eq!(
+        *record(&DRAW_EVENTS),
+        vec!["probe:brightness:0.5/0.125/-1".to_string()],
+        "rheo, ambient and bus ratio must arrive in the order the SDK passes them"
+    );
+    assert_eq!(
+        answer, 0.25,
+        "the ratio the delegate answers with is the one X-Plane must display"
+    );
+    drop(device);
+
+    // A delegate that does not override `brightness` follows the rheostat, which is what a
+    // plain instrument does.
+    reset();
+    let plain = created(
+        ScreenCreateOptions {
+            brightness: BrightnessControl::Delegate,
+            ..create_options("com.example.plain")
+        },
+        BlankCanvas,
+    );
+    let call = captured_create();
+    let brightness = call.brightness.expect("the delegate controls brightness");
+    assert_eq!(
+        unsafe { brightness(0.75, 0.5, 1.0, call.refcon as *mut c_void) },
+        0.75,
+        "the defaulted answer is the rheostat value"
+    );
+    drop(plain);
+}
+
+#[test]
+fn the_screen_and_bezel_hooks_reach_the_delegate() {
+    let _guard = serialized();
+    reset();
+    let device = created_listening("com.example.draws", "probe");
+    let call = captured_create();
+    let refcon = call.refcon as *mut c_void;
+
+    let screen = call
+        .screen_draw
+        .expect("a created device's screen is drawn by its delegate");
+    let bezel = call.bezel_draw.expect("and so is its bezel");
+
+    unsafe { screen(refcon) };
+    assert_eq!(
+        *record(&DRAW_EVENTS),
+        vec!["probe:screen".to_string()],
+        "screen_draw must reach the delegate this registration named"
+    );
+
+    record(&DRAW_EVENTS).clear();
+    unsafe { bezel(0.5, 0.25, 0.125, refcon) };
+    assert_eq!(
+        *record(&DRAW_EVENTS),
+        vec!["probe:bezel:0.5/0.25/0.125".to_string()],
+        "the suggested ambient tint must arrive as the three components X-Plane gave"
+    );
+
+    // The nine input slots are the same trampolines as a customization's, so a created
+    // device answers input through the hooks its delegate already implements.
+    record(&DRAW_EVENTS).clear();
+    let touch = call
+        .screen_touch
+        .expect("a created device registers the input slots too");
+    assert_eq!(
+        unsafe { touch(3, 4, xplm_sys::xplm_MouseDrag as _, refcon) },
+        0,
+        "the input defaults propagate here exactly as they do on a customization"
+    );
+    assert_eq!(
+        *record(&INPUT_EVENTS),
+        vec!["probe:screen_mouse:Drag@(3,4)".to_string()],
+        "and they reach the created device's own delegate"
+    );
+    assert!(
+        record(&DRAW_EVENTS).is_empty(),
+        "an input callback must not reach a draw hook"
+    );
+    drop(device);
+}
+
+#[test]
+fn an_unusable_device_id_is_refused_before_the_call() {
+    let _guard = serialized();
+    reset();
+
+    // X-Plane accepts any string and says nothing; the consequence is a device no aircraft
+    // can show, so every rule the header states is checked here instead.
+    let cases = [
+        (String::new(), "must not be empty"),
+        (
+            "a".repeat(MAX_DEVICE_ID_BYTES + 1),
+            "must be at most 64 bytes",
+        ),
+        (
+            "com.example my.gauge".to_string(),
+            "must not contain whitespace",
+        ),
+        (
+            "com.example\tgauge".to_string(),
+            "must not contain whitespace",
+        ),
+        (
+            "com.example\0gauge".to_string(),
+            "must not contain a NUL byte",
+        ),
+    ];
+    for (id, reason) in cases {
+        let refused = Avionics::create_gl(&create_options(&id), BlankCanvas);
+        assert!(
+            matches!(&refused, Err(Error::InvalidDeviceId(text)) if *text == reason),
+            "an id that {reason} must be refused with that reason, got {refused:?}"
+        );
+        assert!(
+            calls().is_empty(),
+            "a refused id must never reach X-Plane, which accepted it as [{id}]"
+        );
+    }
+
+    // The limit itself is inclusive, and 64 bytes of ASCII is what it counts.
+    let at_limit = "a".repeat(MAX_DEVICE_ID_BYTES);
+    let device = created(create_options(&at_limit), BlankCanvas);
+    assert_eq!(captured_create().device_id, at_limit);
+    assert_eq!(device.device_id(), at_limit.as_str());
+    drop(device);
+}
+
+#[test]
+fn a_refused_creation_holds_nothing_to_destroy() {
+    let _guard = serialized();
+    reset();
+    *record(&SCRIPT_HANDLE) = None; // the null refusal
+
+    let refused = Avionics::create_gl(&create_options("com.example.refused"), BlankCanvas);
+    assert!(
+        matches!(refused, Err(Error::CreateFailed)),
+        "a null from the creation call is X-Plane refusing the device"
+    );
+    assert_eq!(
+        calls(),
+        vec!["XPLMCreateAvionicsEx"],
+        "a device that was never created must not be destroyed, and nothing else is owed"
+    );
+}
+
+#[test]
+fn dropping_a_created_handle_destroys_rather_than_unregisters() {
+    let _guard = serialized();
+    let device = created_listening("com.example.teardown", "probe");
+    let address = unsafe { device.handle() } as usize;
+    reset();
+
+    drop(device);
+
+    assert_eq!(
+        calls(),
+        vec!["XPLMDestroyAvionics"],
+        "a created handle releases the device itself - the one provenance that does - \
+         and must not merely unregister callbacks"
+    );
+    assert_eq!(
+        last_handle(),
+        Some(address),
+        "the destroy must name this device, not another of the plugin's"
+    );
+}
+
+#[test]
+fn needs_drawing_names_this_devices_handle() {
+    let _guard = serialized();
+    let device = created_listening("com.example.ondemand", "probe");
+    let address = unsafe { device.handle() } as usize;
+    reset();
+
+    device.needs_drawing();
+
+    assert_eq!(calls(), vec!["XPLMAvionicsNeedsDrawing"]);
+    assert_eq!(
+        last_handle(),
+        Some(address),
+        "the refresh request must be for this device"
+    );
+    drop(device);
+}
+
+#[test]
+fn a_created_device_is_named_by_the_strings_it_was_given() {
+    let _guard = serialized();
+    reset();
+    let device = created(create_options("com.example.named"), BlankCanvas);
+
+    assert_eq!(device.device_id(), "com.example.named");
+    assert_eq!(device.device_name(), "com.example.named panel unit");
+    // The handle's copy, not the `CString`s the call used: those are gone by now.
+    let debug = format!("{device:?}");
+    assert!(
+        debug.contains("Created") && debug.contains("OpenGl"),
+        "Debug must say whose device this is and how its screen is drawn, got {debug}"
+    );
+    assert!(
+        debug.contains("com.example.named"),
+        "a created device has no DeviceId, so its Debug must carry what it is called, got {debug}"
+    );
+    drop(device);
+}
+
 #[test]
 fn dropping_a_customized_handle_unregisters_rather_than_destroys() {
     let _guard = serialized();
@@ -1796,9 +2416,38 @@ fn a_customized_and_a_borrowed_handle_for_one_device_are_independent() {
     );
 }
 
-/// Only meaningful in a debug build, where the same-thread guard exists: the release of
-/// a customized handle is the first avionics teardown that calls the SDK, so this is
-/// what pins both the wiring and the message it prints.
+/// Only meaningful in a debug build, where the same-thread guard exists: destroying a
+/// created device is the avionics release that deallocates memory X-Plane owns, so this is
+/// what pins the guard in front of *that* call and the message naming it.
+#[cfg(debug_assertions)]
+#[test]
+fn dropping_a_created_handle_on_another_thread_panics_before_destroying() {
+    let _guard = serialized();
+    let device = created_listening("com.example.cross_thread", "probe");
+    // The creation is legitimately in the log by now; what must never appear is the
+    // destroy the guard is supposed to refuse.
+    reset();
+
+    let message = drop_on_another_thread(device);
+
+    assert!(
+        message.contains("avionics::Avionics (XPLMDestroyAvionics) must be released"),
+        "the panic must name the handle and the call it was about to make, got: {message}"
+    );
+    assert!(
+        message.contains("X-Plane's API is main-thread only"),
+        "the panic must say why, got: {message}"
+    );
+    assert!(
+        calls().is_empty(),
+        "the guard must fire before the SDK call, not after it, got {:?}",
+        calls()
+    );
+}
+
+/// Only meaningful in a debug build, where the same-thread guard exists: releasing a
+/// customized handle is the avionics teardown that gives callbacks back, so this pins the
+/// guard's wiring and its message for that call.
 #[cfg(debug_assertions)]
 #[test]
 fn dropping_a_customized_handle_on_another_thread_panics_before_unregistering() {
@@ -1809,42 +2458,7 @@ fn dropping_a_customized_handle_on_another_thread_panics_before_unregistering() 
     // unregistering the guard is supposed to refuse.
     reset();
 
-    // `Avionics` is `!Send`, so reaching another thread needs the kind of `unsafe` a
-    // handle stashed in a `static`, or leaked with `Box::into_raw` and reclaimed later,
-    // effectively performs.
-    struct SendPtr(*mut Avionics<SimCustomized, OpenGl>);
-    // SAFETY: test-only stand-in for that pattern; the handle is dropped exactly once,
-    // in the spawned thread.
-    unsafe impl Send for SendPtr {}
-    // Taken through a method, not `raw.0`: a field path in the closure body would
-    // capture the `!Send` raw pointer itself instead of the wrapper.
-    impl SendPtr {
-        fn into_raw(self) -> *mut Avionics<SimCustomized, OpenGl> {
-            self.0
-        }
-    }
-
-    let raw = SendPtr(Box::into_raw(Box::new(avionics)));
-    let message = std::thread::spawn(move || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(unsafe { Box::from_raw(raw.into_raw()) });
-        }))
-        .err()
-        .map(|payload| {
-            payload
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| {
-                    payload
-                        .downcast_ref::<&str>()
-                        .map(|text| (*text).to_string())
-                })
-                .unwrap_or_default()
-        })
-        .expect("the guard must panic on the spawned thread")
-    })
-    .join()
-    .expect("the guard must panic, not abort the process");
+    let message = drop_on_another_thread(avionics);
 
     assert!(
         message.contains("avionics::Avionics (XPLMUnregisterAvionicsCallbacks) must be released"),
