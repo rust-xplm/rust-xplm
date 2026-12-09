@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+* Added `Browser`, a cockpit device whose screen is a web page, and
+  `Avionics::create_browser` to make one. X-Plane renders the page and the page takes the
+  pointer and keyboard, so a web view has no draw or input hooks and no `needs_drawing`; what
+  it has instead is `BrowserLoad` - the page's load-finished and load-failed callbacks -
+  plus `set_url`, `refresh`, `inject_script` and `add_js_function` on the handle. A page's
+  `xplane.<name>(json)` call runs the closure registered for that name, so
+  `add_js_function("altitude", |avionics, json| ...)` is all a plugin writes, and it never has
+  to work out which name the page used - X-Plane's own callback does not say. This crate owns
+  those closures and drops them with the device. `BrowserCreateOptions` carries a starting url
+  and nothing about drawing, because a device whose screen this plugin does not paint has no
+  repainting or brightness to decide. `add_js_function` refuses a name that is not a JavaScript identifier - which is how a page
+  reaches it, as `xplane.<name>(arg)`, so any alphabet is fine and keywords are too, while
+  `__proto__` is not - and a name that device already registered, both before anything is sent,
+  since X-Plane's only answer to either is a line in Log.txt. A web view is something a
+  device is created as, never something an existing one is customized into, and asking for
+  one on a built-in or borrowed handle does not compile. Like any created device it is
+  destroyed when its handle is released, and it needs `xplm440`.
 * Added `PanelGraphics`, the 4.4 panel-graphics renderer as a content choice, with
   `Avionics::customize_panel_graphics` and `Avionics::create_panel_graphics` beside the
   OpenGL ones. They are the same registration and the same device in every other respect -

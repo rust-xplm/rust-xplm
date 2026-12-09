@@ -46,6 +46,8 @@
 
 use super::*;
 use std::ffi::CStr;
+#[cfg(feature = "xplm440")]
+use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -92,6 +94,54 @@ static LAST_GEOMETRY_OS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
 static LAST_CUSTOMIZE: Mutex<Option<CustomizeCall>> = Mutex::new(None);
 /// One `XPLMCreateAvionics_t`, as the creation stub saw it.
 static LAST_CREATE: Mutex<Option<CreateCall>> = Mutex::new(None);
+/// The url the `XPLMAvionicsSetURL` stub last received.
+#[cfg(feature = "xplm440")]
+static LAST_URL: Mutex<Option<String>> = Mutex::new(None);
+/// The script the `XPLMAvionicsInjectScript` stub last received.
+#[cfg(feature = "xplm440")]
+static LAST_SCRIPT: Mutex<Option<String>> = Mutex::new(None);
+/// The ignore-cache flag the refresh stub last received.
+#[cfg(feature = "xplm440")]
+static LAST_IGNORE_CACHE: Mutex<Option<c_int>> = Mutex::new(None);
+/// Every `xplane.<name>` registration, in the order they were made.
+#[cfg(feature = "xplm440")]
+static BROWSER_FUNCTIONS: Mutex<Vec<RegisteredFunction>> = Mutex::new(Vec::new());
+/// The text each `XPLMReturnString` call was handed, and the address the stub answered with.
+/// Both are needed: the contract is that a browser callback returns the host's pointer
+/// rather than a pointer to a buffer of its own, which is only checkable if the host's
+/// addresses are recorded. Clearing them invalidates any pointer a test still holds, so
+/// dereference one before the next `reset`.
+#[cfg(feature = "xplm440")]
+static RETURNED_JSON: Mutex<Vec<String>> = Mutex::new(Vec::new());
+#[cfg(feature = "xplm440")]
+static HOST_POINTERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// The host's own memory: every string `XPLMReturnString` was given, kept alive so the
+/// pointers handed back stay readable while a test looks at them.
+#[cfg(feature = "xplm440")]
+static HOST_ANSWERS: Mutex<Vec<CString>> = Mutex::new(Vec::new());
+/// What the page callbacks and JS hook recorded, in the order they arrived.
+#[cfg(feature = "xplm440")]
+static BROWSER_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The page-lifecycle slots of a created device, as X-Plane receives them.
+#[cfg(feature = "xplm440")]
+type LoadFinishedFn =
+    Option<unsafe extern "C" fn(xplm_sys::XPLMAvionicsID, *const c_char, *mut c_void)>;
+/// The load-error slot, whose description X-Plane says may be null.
+#[cfg(feature = "xplm440")]
+type LoadErrorFn = Option<
+    unsafe extern "C" fn(xplm_sys::XPLMAvionicsID, *const c_char, *const c_char, *mut c_void),
+>;
+
+/// One `XPLMAvionicsAddBrowserFunction`, as the stub saw it. The `refcon` is this crate's
+/// registration record, so a test calling back through a slot has to pass the pair.
+#[cfg(feature = "xplm440")]
+#[derive(Clone)]
+struct RegisteredFunction {
+    name: String,
+    function: xplm_sys::XPLMAvionicsBrowserCallback_f,
+    refcon: usize,
+}
 /// Which delegate's draw hooks ran, as `"<delegate>:<pass>:<device>"`.
 static DRAW_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Which delegate's input hooks ran, as `"<delegate>:<hook>:<what was delivered>"`.
@@ -219,6 +269,10 @@ struct CreateCall {
     content_type: xplm_sys::XPLMWindowContentType,
     #[cfg(feature = "xplm440")]
     window_with_chrome: c_int,
+    #[cfg(feature = "xplm440")]
+    browser_finished: LoadFinishedFn,
+    #[cfg(feature = "xplm440")]
+    browser_error: LoadErrorFn,
 }
 
 impl CreateCall {
@@ -365,6 +419,17 @@ fn reset() {
     *record(&LAST_CREATE) = None;
     record(&DRAW_EVENTS).clear();
     record(&INPUT_EVENTS).clear();
+    #[cfg(feature = "xplm440")]
+    {
+        *record(&LAST_URL) = None;
+        *record(&LAST_SCRIPT) = None;
+        *record(&LAST_IGNORE_CACHE) = None;
+        record(&BROWSER_FUNCTIONS).clear();
+        record(&RETURNED_JSON).clear();
+        record(&HOST_POINTERS).clear();
+        record(&HOST_ANSWERS).clear();
+        record(&BROWSER_EVENTS).clear();
+    }
     SCRIPT_BOUND.store(0, Ordering::SeqCst);
     SCRIPT_POPUP_VISIBLE.store(0, Ordering::SeqCst);
     SCRIPT_POPPED_OUT.store(0, Ordering::SeqCst);
@@ -506,6 +571,10 @@ pub unsafe extern "C" fn XPLMCreateAvionicsEx(
         content_type: params.contentType,
         #[cfg(feature = "xplm440")]
         window_with_chrome: params.windowWithChrome,
+        #[cfg(feature = "xplm440")]
+        browser_finished: params.browserLoadFinishedFunc,
+        #[cfg(feature = "xplm440")]
+        browser_error: params.browserLoadErrorFunc,
     });
     let scripted = *record(&SCRIPT_HANDLE);
     scripted
@@ -646,6 +715,84 @@ pub unsafe extern "C" fn XPLMSetAvionicsGeometry(
 ) {
     saw("XPLMSetAvionicsGeometry", in_handle);
     *record(&LAST_GEOMETRY) = Some([in_left, in_top, in_right, in_bottom]);
+}
+
+/// Copies a C string out of a stub argument. They all point into a caller's frame that is
+/// gone by the time a test looks at them, so recording the pointer would record rubble.
+#[cfg(feature = "xplm440")]
+fn copied(pointer: *const c_char) -> Option<String> {
+    (!pointer.is_null()).then(|| {
+        unsafe { CStr::from_ptr(pointer) }
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+#[cfg(feature = "xplm440")]
+#[no_mangle]
+pub unsafe extern "C" fn XPLMAvionicsSetURL(
+    in_avionics_id: xplm_sys::XPLMAvionicsID,
+    in_url: *const c_char,
+) {
+    saw("XPLMAvionicsSetURL", in_avionics_id);
+    *record(&LAST_URL) = copied(in_url);
+}
+
+#[cfg(feature = "xplm440")]
+#[no_mangle]
+pub unsafe extern "C" fn XPLMAvionicsRefresh(
+    in_avionics_id: xplm_sys::XPLMAvionicsID,
+    in_ignore_cache: c_int,
+) {
+    saw("XPLMAvionicsRefresh", in_avionics_id);
+    *record(&LAST_IGNORE_CACHE) = Some(in_ignore_cache);
+}
+
+#[cfg(feature = "xplm440")]
+#[no_mangle]
+pub unsafe extern "C" fn XPLMAvionicsInjectScript(
+    in_avionics_id: xplm_sys::XPLMAvionicsID,
+    in_script: *const c_char,
+) {
+    saw("XPLMAvionicsInjectScript", in_avionics_id);
+    *record(&LAST_SCRIPT) = copied(in_script);
+}
+
+#[cfg(feature = "xplm440")]
+#[no_mangle]
+pub unsafe extern "C" fn XPLMAvionicsAddBrowserFunction(
+    in_avionics_id: xplm_sys::XPLMAvionicsID,
+    in_name: *const c_char,
+    in_function: xplm_sys::XPLMAvionicsBrowserCallback_f,
+    in_refcon: *mut c_void,
+) {
+    saw("XPLMAvionicsAddBrowserFunction", in_avionics_id);
+    record(&BROWSER_FUNCTIONS).push(RegisteredFunction {
+        name: copied(in_name).unwrap_or_default(),
+        function: in_function,
+        refcon: in_refcon as usize,
+    });
+}
+
+#[cfg(feature = "xplm440")]
+#[no_mangle]
+pub unsafe extern "C" fn XPLMReturnString(in_string: *const c_char) -> *const c_char {
+    let text = CString::new(copied(in_string).unwrap_or_default())
+        .expect("a copy of a string that was just NUL-terminated");
+    // Moving the `CString` into the arena keeps its allocation, so this address stays good.
+    let answer = text.as_ptr();
+    record(&RETURNED_JSON).push(String::from_utf8_lossy(text.as_bytes()).into_owned());
+    record(&HOST_POINTERS).push(answer as usize);
+    record(&HOST_ANSWERS).push(text);
+    answer
+}
+
+/// The address the host gave for the most recent `XPLMReturnString` call.
+#[cfg(feature = "xplm440")]
+fn host_answer() -> usize {
+    *record(&HOST_POINTERS)
+        .last()
+        .expect("the host stub should have recorded an answer")
 }
 
 #[no_mangle]
@@ -2676,7 +2823,7 @@ mod panel_graphics {
             Avionics::create_panel_graphics(&create_options("com.example my.gauge"), BlankCanvas);
         // The reason string is shared with what `check_device_id` promises.
         const WHITESPACE: &str = "must not contain whitespace";
-        let refused = refused.err().expect("a whitespace id must be refused");
+        let refused = refused.expect_err("a whitespace id must be refused");
         assert!(
             matches!(&refused, Error::InvalidDeviceId(text) if *text == WHITESPACE),
             "a panel-graphics constructor must apply the same id rules, got {refused:?}"
@@ -2699,6 +2846,733 @@ mod panel_graphics {
             vec!["XPLMCreateAvionicsEx"],
             "a device that was never created must not be destroyed"
         );
+    }
+}
+
+// ---- Web views (`xplm440`) ------------------------------------------
+
+/// The browser content type in all its parts - marker, delegate, options, page methods and
+/// the JS closures - none of which exist on a build without `xplm440`.
+#[cfg(feature = "xplm440")]
+mod browser {
+    use super::*;
+
+    /// A delegate that records the page callbacks it is given. A web view's `xplane.*` calls
+    /// are closures rather than hooks, so nothing here scripts those.
+    #[derive(Default)]
+    struct Page;
+
+    impl BrowserLoad for Page {
+        fn page_finished(&mut self, url: &str) {
+            record(&BROWSER_EVENTS).push(format!("finished:{url}"));
+        }
+
+        fn page_failed(&mut self, url: &str, error: Option<&str>) {
+            record(&BROWSER_EVENTS).push(format!("failed:{url}:{}", error.unwrap_or("<none>")));
+        }
+    }
+
+    /// A handler that records the call under `label` and answers with `answer`. The label is
+    /// the point: it says which of a device's names ran, which is what a plugin author gets to
+    /// decide instead of parsing the payload.
+    fn handler(label: &'static str, answer: Option<&'static str>) -> Box<JsHandler> {
+        Box::new(move |_avionics, json| {
+            record(&BROWSER_EVENTS).push(format!("{label}:{json}"));
+            answer.map(str::to_string)
+        })
+    }
+
+    /// A value whose only job is to say, in the same log the SDK stubs write to, when the
+    /// closure holding it is dropped. That is what makes the ordering of a destroy and a
+    /// closure's death observable in one list.
+    struct Dropped(&'static str);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            record(&CALLS).push(self.0);
+        }
+    }
+
+    /// Options for a 480x320 web view, with only the identity and the page interesting.
+    fn browser_options(device_id: &str) -> BrowserCreateOptions {
+        BrowserCreateOptions {
+            geometry: DeviceGeometry {
+                screen: Size::from_wh(480, 320),
+                bezel: Size::from_wh(520, 360),
+                screen_offset: Point::from_xy(20, 20),
+            },
+            url: None,
+            window_with_chrome: false,
+            device_id: device_id.to_string(),
+            device_name: format!("{device_id} page"),
+        }
+    }
+
+    /// Creates a web view with the stubs scripted to accept it.
+    fn created_browser(options: BrowserCreateOptions) -> Avionics<Created, Browser> {
+        *record(&SCRIPT_HANDLE) = Some(fake_handle() as usize);
+        Avionics::create_browser(&options, Page).expect("stubbed creation should be accepted")
+    }
+
+    /// The registrations the stub recorded, oldest first.
+    fn registrations() -> Vec<RegisteredFunction> {
+        record(&BROWSER_FUNCTIONS).clone()
+    }
+
+    /// Calls back through one registration, as a page calling `xplane.<name>(json)` would.
+    fn call_js(
+        device: &Avionics<Created, Browser>,
+        registered: &RegisteredFunction,
+        json: &str,
+    ) -> *const c_char {
+        let json = CString::new(json).expect("a test payload with no NUL byte");
+        let function = registered
+            .function
+            .expect("the stub recorded the slot X-Plane was given");
+        // `handle()` is an `unsafe fn`, and this block is what says the call is sound: it is a
+        // live handle this test owns.
+        let answer = unsafe {
+            function(
+                device.handle(),
+                json.as_ptr(),
+                registered.refcon as *mut c_void,
+            )
+        };
+        assert!(
+            !answer.is_null(),
+            "a browser function must answer with a pointer X-Plane accepts"
+        );
+        answer
+    }
+
+    fn text_of(pointer: *const c_char) -> String {
+        unsafe { CStr::from_ptr(pointer) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn events() -> Vec<String> {
+        record(&BROWSER_EVENTS).clone()
+    }
+
+    fn returned() -> Vec<String> {
+        record(&RETURNED_JSON).clone()
+    }
+
+    /// The null-slot pattern is the whole design of this content type, so it is asserted as
+    /// one thing: X-Plane draws the screen and the web view takes the pointer, so the only
+    /// callbacks a web view has are the two page ones.
+    #[test]
+    fn a_web_view_installs_the_page_callbacks_and_nothing_else() {
+        let _guard = serialized();
+        reset();
+        let device = created_browser(BrowserCreateOptions {
+            url: Some("https://example.invalid/checklist.html".to_string()),
+            window_with_chrome: true,
+            ..browser_options("com.example.checklist")
+        });
+
+        assert_eq!(
+            calls(),
+            vec!["XPLMCreateAvionicsEx", "XPLMAvionicsSetURL"],
+            "creating a web view is one creation, plus the url it was given"
+        );
+        let call = captured_create();
+        assert_eq!(
+            call.content_type,
+            xplm_sys::xplm_WindowContentTypeBrowser as xplm_sys::XPLMWindowContentType,
+            "create_browser is the web-view constructor"
+        );
+        assert_eq!(
+            call.struct_size,
+            mem::size_of::<xplm_sys::XPLMCreateAvionics_t>() as c_int,
+            "X-Plane reads the struct size to decide which fields exist"
+        );
+        assert_eq!(
+            call.screen,
+            (480, 320),
+            "the page is sampled into a screen this big"
+        );
+        assert_eq!(call.bezel, (520, 360), "and covers a bezel this big");
+        assert_eq!(call.screen_offset, (20, 20), "at this place in it");
+        assert_eq!(call.window_with_chrome, 1);
+        assert_eq!(call.device_id, "com.example.checklist");
+        assert_eq!(call.device_name, "com.example.checklist page");
+        assert_eq!(
+            *record(&LAST_URL),
+            Some("https://example.invalid/checklist.html".to_string()),
+            "the url is applied straight after creation, which the SDK says is safe"
+        );
+        assert_eq!(
+            call.draw_on_demand, 0,
+            "there is no repainting of ours to defer, so the flag stays at the SDK's default"
+        );
+        assert!(
+            call.screen_draw.is_none() && call.bezel_draw.is_none(),
+            "X-Plane draws a web view, so neither draw slot may hold a callback"
+        );
+        assert!(
+            call.brightness.is_none(),
+            "and its brightness is not ours to model"
+        );
+        assert_eq!(
+            call.filled_input_slots(),
+            0,
+            "the web view takes the pointer and keyboard itself, so no input slot is filled"
+        );
+        assert!(
+            call.browser_finished.is_some() && call.browser_error.is_some(),
+            "the two page callbacks are the only slots this content installs"
+        );
+        assert_ne!(
+            call.refcon, 0,
+            "a callback that cannot find its delegate is worse than no callback"
+        );
+        drop(device);
+    }
+
+    #[test]
+    fn a_web_view_created_without_a_url_loads_nothing() {
+        let _guard = serialized();
+        reset();
+        let device = created_browser(browser_options("com.example.empty"));
+
+        assert_eq!(
+            calls(),
+            vec!["XPLMCreateAvionicsEx"],
+            "no url in the options must mean no navigation at all"
+        );
+        assert_eq!(*record(&LAST_URL), None);
+        drop(device);
+    }
+
+    #[test]
+    fn the_page_callbacks_reach_the_delegate() {
+        let _guard = serialized();
+        reset();
+        let device = created_browser(browser_options("com.example.page"));
+        let call = captured_create();
+        let refcon = call.refcon as *mut c_void;
+        let handle = unsafe { device.handle() };
+        let url = CString::new("https://example.invalid/a.html").expect("a test url");
+
+        let finished = call
+            .browser_finished
+            .expect("the load-finished slot is installed");
+        unsafe { finished(handle, url.as_ptr(), refcon) };
+        assert_eq!(
+            events(),
+            vec!["finished:https://example.invalid/a.html".to_string()],
+            "page_finished must see the url X-Plane named"
+        );
+
+        // Both shapes of the description, because the header says the pointer may be null.
+        record(&BROWSER_EVENTS).clear();
+        let failed = call
+            .browser_error
+            .expect("the load-error slot is installed");
+        let reason = CString::new("TLS handshake failed").expect("a test message");
+        unsafe { failed(handle, url.as_ptr(), reason.as_ptr(), refcon) };
+        unsafe { failed(handle, url.as_ptr(), std::ptr::null(), refcon) };
+        assert_eq!(
+            events(),
+            vec![
+                "failed:https://example.invalid/a.html:TLS handshake failed".to_string(),
+                // `None` rather than an empty string: the null is X-Plane saying it has
+                // nothing to report, and a plugin has to be able to tell that apart.
+                "failed:https://example.invalid/a.html:<none>".to_string(),
+            ]
+        );
+        drop(device);
+    }
+
+    /// The reason a JS function is a closure: X-Plane's callback is not told which name the
+    /// page called, so one name, one closure is what lets a device answer them distinctly.
+    #[test]
+    fn each_name_runs_the_closure_registered_for_it() {
+        let _guard = serialized();
+        reset();
+        let mut device = created_browser(browser_options("com.example.page"));
+        device
+            .add_js_function("altitude", handler("altitude", Some("4200")))
+            .expect("a plain name should be accepted");
+        device
+            .add_js_function("log", handler("log", None))
+            .expect("a second plain name should be accepted");
+        let registered = registrations();
+        assert_eq!(registered.len(), 2);
+
+        let altitude = call_js(&device, &registered[0], "\"feet\"");
+        let log = call_js(&device, &registered[1], "{\"line\":\"flaps set\"}");
+
+        assert_eq!(
+            events(),
+            vec![
+                "altitude:\"feet\"".to_string(),
+                "log:{\"line\":\"flaps set\"}".to_string(),
+            ],
+            "each call must run its own closure, and the payload must arrive as the page sent it"
+        );
+        assert_eq!(
+            text_of(altitude),
+            "4200",
+            "that closure's answer is what its Promise resolves to"
+        );
+        assert_eq!(
+            text_of(log),
+            "null",
+            "and a closure with no answer resolves to null"
+        );
+        // One dispatcher for the whole namespace, one record per name: that is the mechanism
+        // the last two assertions depend on.
+        let slot = |entry: &RegisteredFunction| entry.function.map(|function| function as usize);
+        assert_eq!(
+            slot(&registered[0]),
+            slot(&registered[1]),
+            "both names share one dispatcher"
+        );
+        assert_ne!(
+            registered[0].refcon, registered[1].refcon,
+            "and each carries its own record, which is what tells the dispatcher apart"
+        );
+        drop(device);
+    }
+
+    #[test]
+    fn the_closure_sees_the_device_x_plane_is_calling_about() {
+        let _guard = serialized();
+        reset();
+        let mut device = created_browser(browser_options("com.example.id"));
+        let expected = unsafe { device.handle() } as usize;
+        device
+            .add_js_function("ask", move |_avionics, _json| {
+                // Nothing but the device and the JSON reaches a JS call, so this is as much
+                // identity as a plugin can be given - and it is the value `handle()` returns.
+                let same = _avionics as usize == expected;
+                record(&BROWSER_EVENTS).push(if same {
+                    "id:this device".to_string()
+                } else {
+                    "id:some other device".to_string()
+                });
+                None
+            })
+            .expect("a plain name should be accepted");
+        let registered = registrations().pop().expect("one registration");
+
+        call_js(&device, &registered, "{}");
+
+        assert_eq!(
+            events(),
+            vec!["id:this device".to_string()],
+            "the device handed to the closure must be the one the handle names"
+        );
+        drop(device);
+    }
+
+    /// The `XPLMReturnString` contract, both halves: what X-Plane is given, and whose pointer
+    /// it is given.
+    #[test]
+    fn a_page_call_answers_from_x_planes_buffer() {
+        let _guard = serialized();
+        reset();
+        let mut device = created_browser(browser_options("com.example.page"));
+        device
+            .add_js_function(
+                "getAltitude",
+                handler("getAltitude", Some("{\"alt\":4200}")),
+            )
+            .expect("a plain name should be accepted");
+        let registered = registrations()
+            .pop()
+            .expect("the registration should have been recorded");
+        assert_eq!(
+            registered.name, "getAltitude",
+            "the name reaches X-Plane verbatim"
+        );
+
+        let answer = call_js(&device, &registered, "{\"units\":\"feet\"}");
+
+        assert_eq!(
+            text_of(answer),
+            "{\"alt\":4200}",
+            "the closure's answer is what the page's Promise resolves to"
+        );
+        assert_eq!(
+            answer as usize,
+            host_answer(),
+            "the pointer must be the one X-Plane gave us, never a buffer of our own"
+        );
+        assert_eq!(
+            returned(),
+            vec!["{\"alt\":4200}".to_string()],
+            "and the text goes to XPLMReturnString exactly once per call"
+        );
+        drop(device);
+    }
+
+    #[test]
+    fn a_closure_that_returns_text_with_a_nul_resolves_to_null_too() {
+        let _guard = serialized();
+        reset();
+        let mut device = created_browser(browser_options("com.example.nul_answer"));
+        device
+            .add_js_function("ask", handler("ask", Some("bad\0answer")))
+            .expect("a plain name should be accepted");
+        let registered = registrations().pop().expect("one registration");
+
+        let answer = call_js(&device, &registered, "{}");
+
+        assert_eq!(
+            text_of(answer),
+            "null",
+            "a closure that returns text containing a NUL cannot be handed over, and the page \
+             must still get an answer"
+        );
+        assert_eq!(
+            returned(),
+            vec!["null".to_string()],
+            "the unusable text must never reach X-Plane, which would report it as a plugin bug"
+        );
+        assert_eq!(
+            answer as usize,
+            host_answer(),
+            "and even then the pointer is X-Plane's"
+        );
+        drop(device);
+    }
+
+    /// The safety argument for this crate owning the closures: the last thing a name can ever
+    /// see is the destroy of the device it belongs to, and that happens while the record - and
+    /// so the closure - is still alive.
+    #[test]
+    fn a_closure_outlives_the_destroy_that_retires_it() {
+        let _guard = serialized();
+        let mut device = created_browser(browser_options("com.example.last_call"));
+        let guard = Dropped("closure dropped");
+        device
+            .add_js_function("ask", move |_avionics, _json| {
+                // Captured so it is dropped exactly when this closure is, which is the whole
+                // of what this test looks at.
+                let _kept_alive = &guard;
+                None
+            })
+            .expect("a plain name should be accepted");
+        let address = unsafe { device.handle() } as usize;
+        reset();
+
+        drop(device);
+
+        assert_eq!(
+            calls(),
+            vec!["XPLMDestroyAvionics", "closure dropped"],
+            "the destroy must run while the closure is still alive, and X-Plane must never \
+             call the name after it"
+        );
+        assert_eq!(last_handle(), Some(address));
+    }
+
+    #[test]
+    fn a_name_registered_twice_is_refused_rather_than_dropped() {
+        let _guard = serialized();
+        reset();
+        let mut device = created_browser(browser_options("com.example.dup"));
+        device
+            .add_js_function("getAltitude", handler("getAltitude", None))
+            .expect("the first registration should be accepted");
+
+        let again = device.add_js_function("getAltitude", handler("getAltitude", None));
+
+        assert!(
+            matches!(&again, Err(Error::JsFunctionNameTaken(text)) if text == "getAltitude"),
+            "X-Plane keeps the first registration and silently drops the second, which is a \
+             lost function the plugin believes it has, got {again:?}"
+        );
+        assert_eq!(
+            registrations().len(),
+            1,
+            "the second name must never reach X-Plane"
+        );
+        assert_eq!(
+            calls()
+                .iter()
+                .filter(|call| **call == "XPLMAvionicsAddBrowserFunction")
+                .count(),
+            1,
+            "and it must not even be asked for"
+        );
+        drop(device);
+    }
+
+    /// These names cannot be written as `xplane.<name>(arg)`, so they are not functions, and
+    /// each must be refused with the rule that caught it.
+    #[test]
+    fn a_name_that_is_not_a_javascript_identifier_is_refused_before_the_call() {
+        let _guard = serialized();
+        reset();
+        let mut device = created_browser(browser_options("com.example.names"));
+
+        const START: &str = "must start with a letter, `_` or `$`";
+        const CHARS: &str = "must contain only characters a JavaScript identifier may hold";
+        const PROTO: &str = "must not be `__proto__`, which would redefine the object instead \
+                             of a function";
+        for (name, reason) in [
+            ("", "must not be empty"),
+            // Anything a page would have to quote to write is not a function name: a space, a
+            // non-breaking space, punctuation.
+            ("get altitude", CHARS),
+            ("x\u{a0}y", CHARS),
+            ("altitude!", CHARS),
+            ("get-altitude", CHARS),
+            // A name may not begin with a digit or a combining mark, however ordinary both look
+            // later on - and U+00B2 is a case the page's own parser refuses too, because it
+            // normalises to a digit.
+            ("9lives", START),
+            ("-altitude", START),
+            ("\u{301}levation", START),
+            ("\u{b2}", START),
+            // Nor may it hold characters like these. They are all legal in a C string, so X-Plane
+            // would take them and the page would simply never have the function.
+            ("x\u{1f600}", CHARS),
+            ("__proto__", PROTO),
+        ] {
+            let refused = device.add_js_function(name, handler("refused", None));
+            assert!(
+                matches!(&refused, Err(Error::InvalidJsFunctionName(text)) if *text == reason),
+                "[{name}] must be refused with \"{reason}\", got {refused:?}"
+            );
+        }
+
+        assert!(
+            registrations().is_empty(),
+            "a name JS could not write must not be registered"
+        );
+        assert_eq!(
+            calls(),
+            vec!["XPLMCreateAvionicsEx"],
+            "refused names must never reach X-Plane"
+        );
+        drop(device);
+    }
+
+    /// The other side of the same rule, and the part that matters more in practice: names a
+    /// plugin would genuinely pick must not be refused - keywords included, because these names
+    /// are reached as properties, which ECMAScript legalises. `GOOD` is the input and the
+    /// expectation at once, so this cannot drift into asserting a list nobody reads.
+    #[test]
+    fn every_name_a_page_can_actually_write_is_accepted() {
+        const GOOD: &[&str] = &[
+            "altitude",
+            "getAltitude",
+            "get_altitude_2",
+            "x2",
+            "_private",
+            "__x",
+            "$el",
+            "$",
+            "_",
+            // Keywords, plain and contextual. `xplane.class(arg)` and `xplane.let(arg)` are both
+            // valid property access, and a reserved word is only reserved in a statement.
+            "get",
+            "set",
+            "of",
+            "from",
+            "as",
+            "async",
+            "let",
+            "const",
+            "function",
+            "delete",
+            "class",
+            "true",
+            "null",
+            "await",
+            "yield",
+            // Reserved words are case-sensitive, so these were never keywords.
+            "Let",
+            "Function",
+            // A global, not a keyword.
+            "undefined",
+            // Any alphabet the page can render, and a name typed in decomposed form: the
+            // combining mark is an identifier character once it is no longer first.
+            "état",
+            "cafe\u{301}",
+            "π",
+            "高度",
+            "AlturaÑo",
+        ];
+
+        let _guard = serialized();
+        reset();
+        let mut device = created_browser(browser_options("com.example.good_names"));
+
+        for &name in GOOD {
+            let accepted = device.add_js_function(name, handler("accepted", None));
+            assert!(
+                accepted.is_ok(),
+                "[{name}] is a name a page can write and must be accepted, got {accepted:?}"
+            );
+        }
+
+        let names: Vec<String> = registrations().into_iter().map(|done| done.name).collect();
+        assert_eq!(
+            names,
+            GOOD.iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<String>>(),
+            "every legal name must be registered, in order and unchanged, non-ASCII bytes \
+             included"
+        );
+        drop(device);
+    }
+
+    #[test]
+    fn the_navigation_methods_name_this_device() {
+        let _guard = serialized();
+        reset();
+        let device = created_browser(browser_options("com.example.nav"));
+        let address = unsafe { device.handle() } as usize;
+        reset();
+
+        device
+            .set_url("https://example.invalid/b.html")
+            .expect("a plain url should be accepted");
+        assert_eq!(
+            *record(&LAST_URL),
+            Some("https://example.invalid/b.html".to_string()),
+            "the url must arrive as one C string, copied whole"
+        );
+        device.refresh(true);
+        assert_eq!(
+            *record(&LAST_IGNORE_CACHE),
+            Some(1),
+            "the SDK's true is 1, and a shift-reload is the option a plugin asks for by name"
+        );
+        device.refresh(false);
+        assert_eq!(
+            *record(&LAST_IGNORE_CACHE),
+            Some(0),
+            "and the default is a plain reload"
+        );
+        device
+            .inject_script("xplane.ask(\"altitude\")")
+            .expect("a plain script should be accepted");
+        assert_eq!(
+            *record(&LAST_SCRIPT),
+            Some("xplane.ask(\"altitude\")".to_string()),
+            "a script is text, so it must survive unchanged including its quotes"
+        );
+
+        assert_eq!(
+            calls(),
+            vec![
+                "XPLMAvionicsSetURL",
+                "XPLMAvionicsRefresh",
+                "XPLMAvionicsRefresh",
+                "XPLMAvionicsInjectScript",
+            ],
+            "each method is exactly one call"
+        );
+        assert_eq!(
+            last_handle(),
+            Some(address),
+            "and every one of them is for this device"
+        );
+        drop(device);
+    }
+
+    #[test]
+    fn a_string_x_plane_cannot_take_is_refused_without_a_call() {
+        let _guard = serialized();
+        reset();
+        let device = created_browser(browser_options("com.example.nul"));
+        reset();
+
+        assert!(matches!(device.set_url("bad\0url"), Err(Error::Nul(_))));
+        assert!(matches!(
+            device.inject_script("bad\0script"),
+            Err(Error::Nul(_))
+        ));
+        assert!(
+            calls().is_empty(),
+            "a string this crate cannot hand over must not be sent at all"
+        );
+        drop(device);
+    }
+
+    #[test]
+    fn a_url_this_crate_cannot_hand_over_is_refused_before_the_device_exists() {
+        let _guard = serialized();
+        reset();
+
+        let refused = Avionics::create_browser(
+            &BrowserCreateOptions {
+                url: Some("bad\0url".to_string()),
+                ..browser_options("com.example.too_late")
+            },
+            Page,
+        );
+
+        assert!(
+            matches!(refused, Err(Error::Nul(_))),
+            "the url is checked alongside the id and the name, got {refused:?}"
+        );
+        assert!(
+            calls().is_empty(),
+            "creating the device first would leave something to destroy over a bad string"
+        );
+    }
+
+    #[test]
+    fn a_web_views_id_and_a_creation_refusal_follow_the_same_rules() {
+        let _guard = serialized();
+        reset();
+
+        let refused = Avionics::create_browser(&browser_options(""), Page);
+        assert!(
+            matches!(&refused, Err(Error::InvalidDeviceId(text)) if *text == "must not be empty"),
+            "a web view's id is a created device's id, got {refused:?}"
+        );
+        assert!(calls().is_empty(), "a refused id must never reach X-Plane");
+
+        *record(&SCRIPT_HANDLE) = None; // the null refusal
+        let refused = Avionics::create_browser(&browser_options("com.example.refused"), Page);
+        assert!(
+            matches!(refused, Err(Error::CreateFailed)),
+            "a null from the creation call is X-Plane refusing the device"
+        );
+        assert_eq!(
+            calls(),
+            vec!["XPLMCreateAvionicsEx"],
+            "a device that was never created must not be destroyed"
+        );
+    }
+
+    #[test]
+    fn dropping_a_web_view_destroys_it_and_names_itself() {
+        let _guard = serialized();
+        let mut device = created_browser(browser_options("com.example.teardown"));
+        device
+            .add_js_function("ask", handler("ask", None))
+            .expect("a plain name");
+        let address = unsafe { device.handle() } as usize;
+        reset();
+
+        assert_eq!(device.device_id(), "com.example.teardown");
+        assert_eq!(device.device_name(), "com.example.teardown page");
+        let debug = format!("{device:?}");
+        assert!(
+            debug.contains("Created") && debug.contains("Browser"),
+            "Debug must say whose device this is and that its screen is a web view, got {debug}"
+        );
+
+        drop(device);
+
+        assert_eq!(
+            calls(),
+            vec!["XPLMDestroyAvionics"],
+            "a web view is a created device, so releasing it destroys it"
+        );
+        assert_eq!(last_handle(), Some(address));
     }
 }
 

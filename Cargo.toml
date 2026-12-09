@@ -16,6 +16,10 @@ num = { version = "0.4.*", optional = true }
 uom = { version = "0.37.*", optional = true }
 serde = { version = "1.*", optional = true, features = ["derive"] }
 serde_json = { version = "1.*", optional = true }
+# Only avionics' browser-function name check needs this, so it rides the SDK 4.4
+# feature and links into no other build. The tables are what a JavaScript engine
+# uses to decide whether a name can be written.
+unicode-ident = { version = "1", optional = true }
 
 [dev-dependencies]
 derive_more = { version = "2.1.0", features = ["try_from"] }
@@ -27,7 +31,7 @@ derive_more = { version = "2.1.0", features = ["try_from"] }
 default = ["xplm440"]
 xplm420 = ["xplm-sys/xplm420"]
 xplm430 = ["xplm420", "xplm-sys/xplm430"]
-xplm440 = ["xplm430", "xplm-sys/xplm440"]
+xplm440 = ["xplm430", "xplm-sys/xplm440", "dep:unicode-ident"]
 uom_conv = ["uom", "num"]
 number_validation = ["num"]
 # Typed flight-initialization config builders (flight::config); adds optional
