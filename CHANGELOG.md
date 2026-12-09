@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+* Added `Avionics::set_mapped_to_vr`, `Avionics::is_mapped_to_vr` and `Avionics::bind_to`: the
+  two things 4.4 lets a device this plugin created do that it will not do for X-Plane's own
+  devices. One is to put the device's popup in a VR floating window, at the sizes it was created
+  with and mutually exclusive with popping it out in both directions; the mapping is read back
+  from X-Plane rather than remembered here, so a request that went nowhere because no headset is
+  running shows up as that rather than as a claim. The other is to draw the device's screen on a
+  scenery object, which puts it in the 3-D world: every instance drawn from that object shows the
+  device, and the object matches it by id string - the pairing between an `ATTR_cockpit_device`
+  directive and a Rust string literal is reported as
+  `Error::NoMatchingObjectScreen`, naming both, rather than being left as a black screen.
+  `bind_to` hands back an `ObjectBinding` guard, which owns a reference to each side of the pair:
+  it can be stored next to the handle it belongs to and released from anywhere, it keeps the
+  device alive until every binding on it is gone, and dropping it is what takes the device off
+  the object - there is no unbind call, because a binding either has a guard or is not there. It
+  cannot be sent to another thread, which is how the main-thread rule this API carries gets
+  enforced instead of merely stated, and it asks for the handle in an `Rc`, the same sharing the
+  instancing API already asks for with its objects. Neither method exists on a handle for a
+  built-in device, since X-Plane refuses both for one, and all of this needs `xplm440`.
+* Added the `avionics_gauge` example plugin, which creates a device that repaints on demand,
+  draws a readout on it, takes a click on its screen and toggles its popup from a command -
+  including the `needs_drawing` call an on-demand device waits for. On an `xplm440` build it maps
+  the popup to VR and tries to bind the device to a scenery object, logging what X-Plane said
+  either way, since both depend on a headset and an `.obj` that a plugin has to bring itself.
+* Added the `avionics_browser` example plugin (requires `xplm440`), which creates a web-view
+  device on a page of its own, answers that page's `xplane.altitude()` and `xplane.log()` calls
+  from closures, and reloads the page from a command.
+
 * Added `Browser`, a cockpit device whose screen is a web page, and
   `Avionics::create_browser` to make one. X-Plane renders the page and the page takes the
   pointer and keyboard, so a web view has no draw or input hooks and no `needs_drawing`; what
@@ -12,9 +39,10 @@
   to work out which name the page used - X-Plane's own callback does not say. This crate owns
   those closures and drops them with the device. `BrowserCreateOptions` carries a starting url
   and nothing about drawing, because a device whose screen this plugin does not paint has no
-  repainting or brightness to decide. `add_js_function` refuses a name that is not a JavaScript identifier - which is how a page
-  reaches it, as `xplane.<name>(arg)`, so any alphabet is fine and keywords are too, while
-  `__proto__` is not - and a name that device already registered, both before anything is sent,
+  repainting or brightness to decide. `add_js_function` refuses a name that is not a JavaScript
+  identifier - which is how a page reaches it, as `xplane.<name>(arg)`, so any alphabet is fine
+  and keywords are too, while `__proto__` is not - and a name that device already registered, both
+  before anything is sent,
   since X-Plane's only answer to either is a line in Log.txt. A web view is something a
   device is created as, never something an existing one is customized into, and asking for
   one on a built-in or borrowed handle does not compile. Like any created device it is

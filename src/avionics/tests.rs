@@ -59,6 +59,11 @@ use std::sync::{Mutex, MutexGuard};
 mod browser;
 #[cfg(feature = "xplm440")]
 mod panel_graphics;
+// The 4.4 additions a created device gets for itself - VR mapping and object binding - with the
+// four stubs they are: the same reason the content types are separate files, and the reason
+// their stubs live next to them.
+#[cfg(feature = "xplm440")]
+mod vr_and_binding;
 
 // ---- FFI stubs -------------------------------------------------------
 // Definitions for the XPLM symbols the module references, so the test binary links;
@@ -392,6 +397,8 @@ fn reset() {
     record(&INPUT_EVENTS).clear();
     #[cfg(feature = "xplm440")]
     browser::clear_recorded();
+    #[cfg(feature = "xplm440")]
+    vr_and_binding::clear_recorded();
     SCRIPT_BOUND.store(0, Ordering::SeqCst);
     SCRIPT_POPUP_VISIBLE.store(0, Ordering::SeqCst);
     SCRIPT_POPPED_OUT.store(0, Ordering::SeqCst);

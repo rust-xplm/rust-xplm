@@ -133,6 +133,22 @@ name, because X-Plane does not tell the callback which name the page used. Navig
 [`Avionics::inject_script`](crate::avionics::Avionics::inject_script).
 "
 )]
+#![cfg_attr(
+    feature = "xplm440",
+    doc = "
+# Where a created device's screen goes (`xplm440`)
+
+Two things 4.4 makes possible, and only for a device this plugin created:
+[`Avionics::set_mapped_to_vr`](crate::avionics::Avionics::set_mapped_to_vr) maps the popup to a
+VR floating window, mutually exclusive with
+[`pop_out`](crate::avionics::Avionics::pop_out) in both directions, and
+[`Avionics::bind_to`](crate::avionics::Avionics::bind_to) draws the device's screen on a loaded
+[`Object`](crate::scenery::Object), so the device shows up on every
+[`Instance`](crate::instance::Instance) drawn from that object. X-Plane refuses both for the
+devices it ships, so neither method is there to call on a handle that is not ours. A binding is
+a guard, and dropping it is what takes the device back off the object.
+"
+)]
 //! # Call-site and threading
 //!
 //! Every call here is main-thread-only and meant to be made from a callback: the
@@ -164,9 +180,15 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::mem;
 use std::os::raw::{c_char, c_int, c_void};
+// Only the 4.4 object binding needs these two: it shares the loaded object with the plugin by
+// reference count, and the object type it counts is `scenery`'s.
+#[cfg(feature = "xplm440")]
+use std::rc::Rc;
 
 use crate::geometry::{Point, Rect, Size};
 use crate::internal::SameThread;
+#[cfg(feature = "xplm440")]
+use crate::scenery::Object;
 use crate::window::{Cursor, KeyEvent, MouseAction, MouseEvent, ScrollEvent};
 
 // The two 4.4 content types, each in a file of its own because each is a marker, a delegate
@@ -1017,6 +1039,22 @@ pub enum Error {
     /// perfectly good.
     #[error("browser function {0} is already registered")]
     JsFunctionNameTaken(String),
+    /// [`Avionics::bind_to`] found no screen in that object for this device, so X-Plane made no
+    /// binding and there is nothing to release.
+    ///
+    /// The two names have to agree: the object's `ATTR_cockpit_device` directive names this
+    /// device's id string, and X-Plane matches them byte for byte. Since it reports the
+    /// mismatch by returning 0, this is the rare case where the SDK's failure is worth a type -
+    /// the alternative is an object whose device screen stays black with no explanation.
+    #[cfg(feature = "xplm440")]
+    #[error("object {object} has no cockpit-device screen for device id {device_id}")]
+    NoMatchingObjectScreen {
+        /// The object's path, as it was loaded.
+        object: String,
+        /// The id this device is registered under, which is what the object's
+        /// `ATTR_cockpit_device` directive must name.
+        device_id: String,
+    },
 }
 
 /// A cockpit device: one of X-Plane's built-ins, or one you created.
@@ -1192,6 +1230,13 @@ impl<O: Ownership, C: ContentOf<O>> Avionics<O, C> {
     ///
     /// Popping out and VR mapping are mutually exclusive: if the device is currently
     /// mapped to VR, this clears that mapping first.
+    #[cfg_attr(
+        feature = "xplm440",
+        doc = "
+That mapping is set by [`Avionics::set_mapped_to_vr`], which is where it is read back \
+too.
+"
+    )]
     pub fn pop_out(&self) {
         unsafe { xplm_sys::XPLMPopOutAvionics(self.handle) };
     }
@@ -1328,6 +1373,13 @@ impl<C: ContentOf<Created>> Avionics<Created, C> {
     /// This is what an aircraft's OBJ file must mark with `ATTR_cockpit_device` for the device to
     /// appear in that aircraft's 3-D cockpit, and it is unique to this device among this plugin's.
     ///
+    #[cfg_attr(
+        feature = "xplm440",
+        doc = "The same string is also what an object's `ATTR_cockpit_device` directive names for \
+[`Avionics::bind_to`] to match it, and what its `ATTR_manip_device` manipulator names to make that \
+screen clickable.
+"
+    )]
     /// ```compile_fail
     /// // The two naming schemes follow the provenance: a built-in device has a
     /// // `DeviceId`, and never a string this plugin chose.
@@ -1374,6 +1426,205 @@ impl<C: ContentOf<Created> + PluginDrawn> Avionics<Created, C> {
     /// ```
     pub fn needs_drawing(&self) {
         unsafe { xplm_sys::XPLMAvionicsNeedsDrawing(self.handle) };
+    }
+}
+
+/// What a device this plugin created can do that X-Plane's own devices cannot: go to a VR
+/// floating window, and have its screen drawn on a scenery object of the plugin's. Both are
+/// 4.4 additions, and both are refused for built-in devices by X-Plane itself - here they are
+/// simply absent from a handle that cannot use them.
+#[cfg(feature = "xplm440")]
+impl<C: ContentOf<Created>> Avionics<Created, C> {
+    /// Maps this device's popup to a VR floating window, or brings it back to the X-Plane
+    /// window.
+    ///
+    /// The VR window shows the device's bezel and screen at the sizes it was created with, and
+    /// avionics in VR are not user-resizable. Mapping is independent of
+    /// [`Avionics::set_popup_visible`]: a hidden popup mapped to VR stays hidden until it is
+    /// made visible.
+    ///
+    /// Mapping to VR and being popped out as an OS window are mutually exclusive, in both
+    /// directions: this clears a pop-out, and [`Avionics::pop_out`] clears this. That is the
+    /// same relationship `window`'s own pop-out and VR flags have.
+    ///
+    /// X-Plane ignores this call - with a line in Log.txt - when VR is not running on the
+    /// headset, which is why there is nothing to report here: the mapping is not remembered by
+    /// this crate either, so read it back with [`Avionics::is_mapped_to_vr`].
+    ///
+    /// ```compile_fail
+    /// // X-Plane refuses to VR-map a device it shipped, so a handle for one has nothing to
+    /// // ask: the methods are bounded to the provenance where the call can do something.
+    /// fn _built_in_in_vr(
+    ///     device: &xplm::avionics::Avionics<
+    ///         xplm::avionics::SimCustomized,
+    ///         xplm::avionics::OpenGl,
+    ///     >,
+    /// ) {
+    ///     device.set_mapped_to_vr(true);
+    /// }
+    /// ```
+    pub fn set_mapped_to_vr(&self, mapped: bool) {
+        unsafe { xplm_sys::XPLMSetAvionicsMappedToVR(self.handle, c_int::from(mapped)) };
+    }
+
+    /// Whether this device's popup is mapped to a VR floating window.
+    ///
+    /// True exactly when the last thing asked for was a VR mapping, and the popup has not since
+    /// been unmapped, popped out, or left with VR shutting down beneath it - so this reports
+    /// X-Plane's state rather than this plugin's requests, which is what makes it worth asking.
+    pub fn is_mapped_to_vr(&self) -> bool {
+        unsafe { xplm_sys::XPLMIsAvionicsMappedToVR(self.handle) != 0 }
+    }
+
+    /// Draws this device's screen on `object`, for as long as the returned guard is alive.
+    ///
+    /// This is how a device's screen gets onto an object rather than into a window: load a `.obj`,
+    /// bind it to the device with this method, and every [`Instance`](crate::instance::Instance)
+    /// drawn from that object shows the device - the binding is a property of the object, not of
+    /// one drawing of it.
+    ///
+    /// The object has to be marked for it: its screen carries an `ATTR_cockpit_device` naming this
+    /// device's [`device_id`](Avionics::device_id), and X-Plane matches the two byte for byte. That
+    /// is a pairing nobody can check for you - the object is modelled in a 3-D tool, the id is in
+    /// your Rust source - so a mismatch comes as [`Error::NoMatchingObjectScreen`], which X-Plane
+    /// does report, rather than as a black screen.
+    ///
+    /// Brightness on the object follows the device's own [`BrightnessControl`] rather than the
+    /// aircraft's electrical system, and clicks on the screen need an `ATTR_manip_device`
+    /// manipulator over the same mesh.
+    ///
+    /// The guard owns a reference to each side of the pair it names, which is what makes it
+    /// usable wherever a plugin keeps its state: it can be stored beside the handle, outlive the
+    /// plugin's own handle, and still release correctly, because both things its release names
+    /// are alive when it runs. The price is the flip side of that - a device with a binding on it
+    /// is not destroyed until the binding is gone as well - and needing the handle in an
+    /// [`Rc`], which is the same sharing this crate already asks for when it hands
+    /// out objects to `instance`. On a plain `Avionics` there is no `bind_to` to find at all, and
+    /// the fix is the one-line `Rc::new(handle)`.
+    ///
+    /// One guard per object and device. Dropping either of two guards made for the same pair
+    /// clears that pair's binding, because that is what X-Plane's call does.
+    ///
+    /// ```no_run
+    /// use std::rc::Rc;
+    ///
+    /// use xplm::avionics::{Avionics, Created, OpenGl};
+    /// use xplm::scenery::Object;
+    ///
+    /// # fn start(device: &Rc<Avionics<Created, OpenGl>>)
+    /// # -> Result<(), xplm::avionics::Error> {
+    /// // Loading is `scenery`'s business and its own error type, so it is not converted on the
+    /// // way in here: a plugin that has no panel to draw on has no binding to make, and that
+    /// // is not a device error.
+    /// let Ok(panel) = Object::load("plugins/rust-xplm/gauge_panel.obj") else {
+    ///     return Ok(());
+    /// };
+    /// // Held for as long as the gauge should be visible on that object.
+    /// let _binding = device.bind_to(Rc::new(panel))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoMatchingObjectScreen`] if X-Plane found no screen in `object` for this device,
+    /// which means the two id strings do not match.
+    #[must_use = "the binding lasts only as long as the guard; dropping it clears the device's \
+                  screen from the object"]
+    /// ```compile_fail
+    /// // And only a device created here can be drawn on an object, so a handle for one of
+    /// // X-Plane's has no binding to ask for. The argument is beside the point, which is why
+    /// // this takes an object rather than loading one.
+    /// fn _bind_a_built_in(
+    ///     device: &std::rc::Rc<
+    ///         xplm::avionics::Avionics<xplm::avionics::SimOwned, xplm::avionics::SimContent>,
+    ///     >,
+    ///     object: std::rc::Rc<xplm::scenery::Object>,
+    /// ) {
+    ///     let _ = device.bind_to(object);
+    /// }
+    /// ```
+    pub fn bind_to(self: &Rc<Self>, object: Rc<Object>) -> Result<ObjectBinding<C>, Error> {
+        // X-Plane matches the object's screen to the device by id string, and says so: 0 is a
+        // binding that never happened, so there is nothing for a guard to undo.
+        let bound = unsafe { xplm_sys::XPLMSetObjectAvionics(object.as_raw(), self.handle) };
+        if bound == 0 {
+            return Err(Error::NoMatchingObjectScreen {
+                object: object.path().to_string(),
+                device_id: self.identity.id().to_string(),
+            });
+        }
+        Ok(ObjectBinding {
+            device: Rc::clone(self),
+            object,
+        })
+    }
+}
+
+/// A created device bound to a scenery object, made by [`Avionics::bind_to`].
+///
+/// The device's screen is drawn on the object - on every instance drawn from it - and dropping
+/// this guard is what ends that: X-Plane restores the object's device screen to black and
+/// detaches its click handler. There is no unbind method, because there is no second answer to
+/// give: a binding either has a guard or is not there.
+///
+/// It owns a reference to the device and one to the object, so it is sound to drop from
+/// anywhere - including after the plugin has released its own handle, which is the case a
+/// guard-only release path has to get right. Dropping the last reference to the device is what
+/// destroys it, so a bound device waits for its bindings.
+///
+/// `!Send`, holding an [`Rc`] on each side, so a guard cannot be carried to another thread to
+/// drop: that is how the main-thread rule this API carries is enforced rather than merely
+/// stated.
+///
+/// ```compile_fail
+/// // Not that a plugin could try: neither reference the guard holds is `Send`. Written out
+/// // rather than inferred, so the failure is the bound and not the spelling.
+/// fn _assert_send<T: Send>() {}
+///
+/// fn _take_it() {
+///     _assert_send::<xplm::avionics::ObjectBinding<xplm::avionics::OpenGl>>();
+/// }
+/// ```
+#[cfg(feature = "xplm440")]
+#[derive(Debug)]
+pub struct ObjectBinding<C: ContentOf<Created>> {
+    /// The device, counted rather than borrowed: `XPLMClearObjectAvionics` names it, and the
+    /// destroy that would have cleared the binding on its own cannot have run yet, because this
+    /// reference is what the device is kept alive by.
+    device: Rc<Avionics<Created, C>>,
+    /// The object, counted for the same reason in the other direction - X-Plane has no "unbind
+    /// everything this object had", so an object that unloaded first would leave a clear naming
+    /// a freed handle.
+    object: Rc<Object>,
+}
+
+#[cfg(feature = "xplm440")]
+impl<C: ContentOf<Created>> Drop for ObjectBinding<C> {
+    fn drop(&mut self) {
+        unsafe {
+            xplm_sys::XPLMClearObjectAvionics(self.object.as_raw(), self.device.handle);
+        }
+    }
+}
+
+#[cfg(feature = "xplm440")]
+impl<C: ContentOf<Created>> ObjectBinding<C> {
+    /// The object this device is drawn on.
+    ///
+    /// A new reference to the same loaded object, so this is what to hand to
+    /// [`Instance::new`](crate::instance::Instance::new) when the plugin wants to draw the
+    /// object it just bound a device to.
+    pub fn object(&self) -> Rc<Object> {
+        Rc::clone(&self.object)
+    }
+
+    /// The device this binding keeps on that object.
+    ///
+    /// Counted, like the guard's own reference, so asking for it cannot leave a device with
+    /// nobody holding it.
+    pub fn device(&self) -> Rc<Avionics<Created, C>> {
+        Rc::clone(&self.device)
     }
 }
 

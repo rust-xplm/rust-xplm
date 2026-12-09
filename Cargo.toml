@@ -82,3 +82,12 @@ crate-type = ["cdylib"]
 name = "weather_setter"
 crate-type = ["cdylib"]
 required-features = ["xplm420"]
+
+[[example]]
+name = "avionics_gauge"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "avionics_browser"
+crate-type = ["cdylib"]
+required-features = ["xplm440"]
