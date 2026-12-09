@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+* Extended the `avionics` module with the pointer's side of a customization. A delegate
+  now implements `DeviceInput` as well, whose nine hooks are X-Plane's input callbacks for
+  a device: clicks on its screen and on its bezel, left button and right, the wheel over
+  each, the cursor over each, and keystrokes while the popup has keyboard focus. Each
+  answers with `EventDisposition`, `Consume` or `Propagate`, because the SDK spells that
+  "return true to consume" - the reverse of what this crate's window delegates return, so
+  a bool here would quietly invert for anyone moving handling code between the two. Every
+  hook has a default and every default is what a null callback means to X-Plane, so a
+  customization registers all nine unconditionally and a delegate that handles no input
+  implements `DeviceInput` without overriding anything and changes nothing; asking for
+  neither draw pass is now a real input-only customization. The pair of traits
+  `customize_gl` takes is named by `BuiltinDelegate`, blanket-implemented like
+  `AvionicsDelegate`. Keystrokes arrive decoded as `window`'s `KeyEvent`, plus the flag
+  that says this is the last one before X-Plane takes the keyboard back - a plugin window
+  never sees that one - and positions are the device's own, so `MouseEvent` and
+  `ScrollEvent` now say their space is whichever callback delivered them.
 * Extended the `avionics` module with customization of a built-in device's drawing.
   `Avionics::customize_gl` takes a `CustomizeOptions` - which device, and whether to
   draw before X-Plane, after it, or both - and a delegate implementing `BuiltinDraw`,

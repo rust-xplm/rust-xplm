@@ -80,7 +80,7 @@
 //! the combinations the SDK allows can be written at all - see
 //! [`Avionics`](crate::avionics::Avionics) on which methods each combination has.
 //!
-//! # Drawing around a built-in device
+//! # Drawing and input around a built-in device
 //!
 //! [`Avionics::customize_gl`](crate::avionics::Avionics::customize_gl) registers
 //! [`BuiltinDraw`](crate::avionics::BuiltinDraw) hooks for one of X-Plane's own
@@ -88,6 +88,14 @@
 //! decides whether X-Plane draws at all, and one after, which draws on top of it. The
 //! handle it returns is `Avionics<SimCustomized, OpenGl>`, it can do everything a
 //! borrowed handle can, and releasing it unregisters exactly those callbacks.
+//!
+//! One of those callbacks X-Plane gives back is the pointer's, so a device whose screen
+//! is a touchscreen can be driven from it:
+//! [`DeviceInput`](crate::avionics::DeviceInput) answers clicks, wheel, cursor and
+//! keystrokes on the device's screen and on the bezel around it, each with an
+//! [`EventDisposition`](crate::avionics::EventDisposition) that says out loud whether the
+//! event was ours - the SDK's word for that is "return true to consume", which is the
+//! opposite of what this crate's window delegates return.
 //!
 //! # Call-site and threading
 //!
@@ -107,10 +115,11 @@
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem;
-use std::os::raw::{c_int, c_void};
+use std::os::raw::{c_char, c_int, c_void};
 
 use crate::geometry::{Point, Rect};
 use crate::internal::SameThread;
+use crate::window::{Cursor, KeyEvent, MouseAction, MouseEvent, ScrollEvent};
 
 /// Sealing for the marker traits: the marker sets below are exhaustive, so what a
 /// handle does on drop and which methods it has cannot be extended from outside
@@ -381,14 +390,15 @@ impl ContentOf<SimOwned> for SimContent {
 /// A screen this plugin draws with OpenGL/`XPLMGraphics` calls.
 ///
 /// This is what [`Avionics::customize_gl`] makes a built-in device's screen: X-Plane
-/// still renders the device, and our hooks paint beneath or above that. The delegate
-/// such a handle needs is [`BuiltinDraw`].
+/// still renders the device, and our hooks paint beneath or above that. The delegate such
+/// a handle needs is [`BuiltinDelegate`]: [`BuiltinDraw`] for the two draw passes and
+/// [`DeviceInput`] for the pointer and keyboard.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum OpenGl {}
 
 impl private::Sealed for OpenGl {}
 impl ContentOf<SimCustomized> for OpenGl {
-    type Delegate = dyn BuiltinDraw;
+    type Delegate = dyn BuiltinDelegate;
 }
 
 /// Content whose screen is drawn by this plugin, so asking X-Plane to re-render it
@@ -475,10 +485,175 @@ impl BeforeDraw {
     }
 }
 
+/// Screen, bezel and keyboard input for a device this plugin draws or draws on.
+///
+/// The nine hooks correspond one-to-one to X-Plane's input callbacks for a device: four
+/// for clicks (screen and bezel, left and right button), two for the wheel, two for the
+/// cursor, one for the keyboard. Which one X-Plane called is *not* in the callback's
+/// arguments, so they are separate hooks rather than one hook and a flag.
+///
+/// Every hook has a default, and every default is what a null callback means to X-Plane:
+/// the event is not ours, or the cursor is X-Plane's to choose. That matters because a
+/// customization registers all nine whether or not the delegate overrides any of them -
+/// see [`CustomizeOptions`] for why there is no per-input flag - so a delegate that
+/// handles no input implements this trait without overriding anything and changes
+/// nothing.
+///
+/// Positions are the device's own, not the global X-Plane window space a
+/// [`window`](crate::window) delegate is handed: the screen hooks fire only for the
+/// device's screen and the bezel hooks only for its bezel, and each says where in that
+/// part of the device the pointer was. Handling code therefore does not move between the
+/// two APIs unchanged.
+///
+/// ```no_run
+/// use xplm::avionics::{
+///     Avionics, BeforeDraw, BuiltinDraw, CustomizeOptions, DeviceId, DeviceInput,
+///     EventDisposition,
+/// };
+/// use xplm::window::{MouseAction, MouseEvent};
+///
+/// /// Drives the pilot's GNS430 from clicks on its screen, showing X-Plane's own
+/// /// rendering only while nothing is being pressed.
+/// #[derive(Default)]
+/// struct Touchscreen {
+///     pressed: bool,
+/// }
+///
+/// impl BuiltinDraw for Touchscreen {
+///     fn before_draw(&mut self, _device: DeviceId) -> BeforeDraw {
+///         if self.pressed {
+///             BeforeDraw::Suppress
+///         } else {
+///             BeforeDraw::LetXPlaneDraw
+///         }
+///     }
+/// }
+///
+/// impl DeviceInput for Touchscreen {
+///     fn screen_mouse(&mut self, event: MouseEvent) -> EventDisposition {
+///         self.pressed = matches!(event.action(), MouseAction::Down);
+///         // X-Plane must not also drive the real unit behind this one.
+///         EventDisposition::Consume
+///     }
+/// }
+///
+/// # fn start() -> Result<(), xplm::avionics::Error> {
+/// let gns = Avionics::customize_gl(
+///     &CustomizeOptions {
+///         device: DeviceId::Gns430_1,
+///         draw_before: true,
+///         draw_after: false,
+///     },
+///     Touchscreen::default(),
+/// )?;
+/// gns.take_keyboard_focus();
+/// # Ok(())
+/// # }
+/// ```
+pub trait DeviceInput: AvionicsDelegate {
+    /// A click (or drag, or release) inside the device's screen.
+    ///
+    /// This is the hook for a device that behaves like a touchscreen.
+    fn screen_mouse(&mut self, _event: MouseEvent) -> EventDisposition {
+        EventDisposition::default()
+    }
+
+    /// The same, for the right mouse button.
+    fn screen_right_mouse(&mut self, _event: MouseEvent) -> EventDisposition {
+        EventDisposition::default()
+    }
+
+    /// A click on the bezel: the frame around the screen in a 2-D popup, where a
+    /// built-in device keeps its own buttons and a created device can draw its own.
+    fn bezel_mouse(&mut self, _event: MouseEvent) -> EventDisposition {
+        EventDisposition::default()
+    }
+
+    /// The same, for the right mouse button.
+    fn bezel_right_mouse(&mut self, _event: MouseEvent) -> EventDisposition {
+        EventDisposition::default()
+    }
+
+    /// The wheel turned over the screen; see [`ScrollEvent`] for where the amount lands.
+    fn screen_scroll(&mut self, _event: ScrollEvent) -> EventDisposition {
+        EventDisposition::default()
+    }
+
+    /// The wheel turned over the bezel, e.g. for a bezel knob a popup draws.
+    fn bezel_scroll(&mut self, _event: ScrollEvent) -> EventDisposition {
+        EventDisposition::default()
+    }
+
+    /// Which cursor to show while the pointer is over the screen.
+    ///
+    /// [`Cursor::Default`] leaves the choice to X-Plane, exactly as if this hook had not
+    /// been registered at all.
+    fn screen_cursor(&mut self, _position: Point<i32>) -> Cursor {
+        Cursor::Default
+    }
+
+    /// Which cursor to show while the pointer is over the bezel.
+    fn bezel_cursor(&mut self, _position: Point<i32>) -> Cursor {
+        Cursor::Default
+    }
+
+    /// A keystroke while the device's popup has keyboard focus, which
+    /// [`Avionics::take_keyboard_focus`] is how a plugin asks for.
+    ///
+    /// `losing_focus` marks the *last* event before X-Plane takes the keyboard back -
+    /// usually the click elsewhere that did it. The event still has to be answered, and
+    /// propagating it is what lets whatever dismissed the focus do its job.
+    fn keyboard(&mut self, _event: KeyEvent, _losing_focus: bool) -> EventDisposition {
+        EventDisposition::default()
+    }
+}
+
+/// What a [`DeviceInput`] hook tells X-Plane to do with the event it handed over.
+///
+/// Both X-Plane APIs this crate wraps spell the answer "return true to consume", but
+/// [`WindowDelegate`](crate::window::WindowDelegate)'s methods return a bool with the
+/// *opposite* convention - "return false to consume" - so a bool here would be a silent
+/// inversion trap for anyone moving input handling between the two.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum EventDisposition {
+    /// The event was ours and X-Plane must not process it too. Needed whenever X-Plane
+    /// would drive the real control behind our drawing as well as our own.
+    Consume,
+    /// X-Plane may still handle the event, as it would if no callback were registered.
+    /// The default, and the safe answer when handling did not happen.
+    #[default]
+    Propagate,
+}
+
+impl EventDisposition {
+    /// The SDK's answer: these callbacks return true to consume the event and false to
+    /// let X-Plane process it.
+    fn as_xplm(self) -> c_int {
+        match self {
+            EventDisposition::Consume => 1,
+            EventDisposition::Propagate => 0,
+        }
+    }
+}
+
+/// The delegate of a customized built-in device: both callback families such a device
+/// can be given.
+///
+/// Blanket-implemented, so there is nothing to write for it - implement [`BuiltinDraw`]
+/// and [`DeviceInput`] and this comes with them. It exists because a `dyn` type may name
+/// only one principal trait and `Avionics<SimCustomized, OpenGl>` stores one box; it also
+/// states what the customization requires, which is why a draw-only delegate still has to
+/// implement [`DeviceInput`] - every hook's default is the pass-through answer.
+pub trait BuiltinDelegate: BuiltinDraw + DeviceInput {}
+
+impl<T: BuiltinDraw + DeviceInput> BuiltinDelegate for T {}
+
 /// Which built-in device to customize, and which of X-Plane's two draw passes to join.
 ///
-/// Input needs no flag here: which input callbacks a registration installs follows from
-/// what the delegate can do, and a `BuiltinDraw` delegate does nothing but draw.
+/// Only the passes are asked for, because only they are optional. A customization
+/// registers the device's nine input callbacks too: the delegate it takes can answer all
+/// nine, and one that overrides nothing gives X-Plane the same answer a null callback
+/// would.
 #[derive(Debug, Copy, Clone)]
 pub struct CustomizeOptions {
     /// The built-in device whose drawing we join.
@@ -828,12 +1003,19 @@ impl Avionics<SimCustomized, OpenGl> {
     /// [`Avionics::for_device`] handle for the same device stays valid, and so does
     /// this one if that is dropped first.
     ///
-    /// Ask for at least one pass: a customization with neither flag set registers no
-    /// callback at all, which is what [`Avionics::for_device`] is for.
+    /// Customizing a device also takes its input: the delegate's [`DeviceInput`] hooks
+    /// answer clicks, the wheel, the cursor and keystrokes on the device's screen and on
+    /// its bezel. All nine are registered, because this delegate can answer every one and
+    /// each hook's default is the same answer a null callback would have given - so a
+    /// delegate that only draws leaves X-Plane's own handling of the device alone.
+    ///
+    /// Neither pass asked for is still a useful registration: that is input without
+    /// drawing. A handle that intercepts nothing at all is what [`Avionics::for_device`]
+    /// is for.
     ///
     /// ```no_run
     /// use xplm::avionics::{
-    ///     Avionics, AvionicsDelegate, BuiltinDraw, CustomizeOptions, DeviceId,
+    ///     Avionics, BuiltinDraw, CustomizeOptions, DeviceId, DeviceInput,
     /// };
     ///
     /// /// Draws a highlight over what X-Plane put on the pilot's MCDU.
@@ -845,6 +1027,11 @@ impl Avionics<SimCustomized, OpenGl> {
     ///         // 2-D drawing in device coordinates, on top of X-Plane's rendering.
     ///     }
     /// }
+    ///
+    /// // The customization answers X-Plane's input callbacks as well, so the delegate
+    /// // has to implement that family too. Overriding nothing means every event is
+    /// // propagated: the same answer X-Plane had before this plugin existed.
+    /// impl DeviceInput for Highlight {}
     ///
     /// let mcdu = Avionics::customize_gl(
     ///     &CustomizeOptions {
@@ -878,18 +1065,18 @@ impl Avionics<SimCustomized, OpenGl> {
     ///     NotADelegate,
     /// );
     /// ```
-    pub fn customize_gl<D: BuiltinDraw>(
+    pub fn customize_gl<D: BuiltinDelegate>(
         options: &CustomizeOptions,
         delegate: D,
     ) -> Result<Self, Error> {
         let mut boxed = Box::new(delegate);
         // The `refcon` outlives this call and must survive the handle being moved, so it
         // names the delegate's own allocation, whose address the box keeps fixed, rather
-        // than anything inside `Avionics`. Coercing the box to `Box<dyn BuiltinDraw>`
+        // than anything inside `Avionics`. Coercing the box to `Box<dyn BuiltinDelegate>`
         // widens its pointer with a vtable; it does not move the delegate, so the address
         // taken here is the one the callbacks get.
         let delegate_ptr: *mut D = &mut *boxed;
-        let delegate: Box<dyn BuiltinDraw> = boxed;
+        let delegate: Box<dyn BuiltinDelegate> = boxed;
         let refcon = delegate_ptr.cast::<c_void>();
 
         let mut params = customize_params::<D>(options, refcon);
@@ -922,12 +1109,12 @@ type BuiltinDrawHook = unsafe extern "C" fn(xplm_sys::XPLMDeviceID, c_int, *mut 
 /// because that is the only way to hand X-Plane a callback that can still find the
 /// delegate: see [`builtin_draw_hook`]. Split out from [`Avionics::customize_gl`] so
 /// the callback slots are testable without a simulator.
-fn customize_params<D: BuiltinDraw>(
+fn customize_params<D: BuiltinDelegate>(
     options: &CustomizeOptions,
     refcon: *mut c_void,
 ) -> xplm_sys::XPLMCustomizeAvionics_t {
-    // One trampoline for both slots - the callback is told which pass it is in. A slot
-    // is filled only for a pass the caller asked for, because a non-null slot is a
+    // One trampoline for both draw slots - the callback is told which pass it is in. A
+    // slot is filled only for a pass the caller asked for, because a non-null slot is a
     // promise that X-Plane may call it on every frame.
     let draw_hook: BuiltinDrawHook = builtin_draw_hook::<D>;
     xplm_sys::XPLMCustomizeAvionics_t {
@@ -935,24 +1122,50 @@ fn customize_params<D: BuiltinDraw>(
         deviceId: options.device.as_xplm(),
         drawCallbackBefore: options.draw_before.then_some(draw_hook),
         drawCallbackAfter: options.draw_after.then_some(draw_hook),
-        // Which input callbacks to install follows from what the delegate can do, and a
-        // `BuiltinDraw` delegate does nothing but draw. A null slot is X-Plane's "do
-        // nothing here", which is exactly the default behaviour of these hooks.
-        bezelClickCallback: None,
-        bezelRightClickCallback: None,
-        bezelScrollCallback: None,
-        bezelCursorCallback: None,
-        screenTouchCallback: None,
-        screenRightTouchCallback: None,
-        screenScrollCallback: None,
-        screenCursorCallback: None,
-        keyboardCallback: None,
+        // The nine input slots, by contrast, are filled unconditionally: the delegate
+        // this constructor takes can answer every one of them, so there is nothing for
+        // the caller to choose, and a delegate that overrides no hook gives X-Plane the
+        // same answer a null slot would have. Each slot needs its own function because
+        // these callbacks are not told which one X-Plane called.
+        bezelClickCallback: Some(bezel_mouse_hook::<D>),
+        bezelRightClickCallback: Some(bezel_right_mouse_hook::<D>),
+        bezelScrollCallback: Some(bezel_scroll_hook::<D>),
+        bezelCursorCallback: Some(bezel_cursor_hook::<D>),
+        screenTouchCallback: Some(screen_mouse_hook::<D>),
+        screenRightTouchCallback: Some(screen_right_mouse_hook::<D>),
+        screenScrollCallback: Some(screen_scroll_hook::<D>),
+        screenCursorCallback: Some(screen_cursor_hook::<D>),
+        keyboardCallback: Some(keyboard_hook::<D>),
         refcon,
         // The OpenGL bridge, i.e. the API the drawing in these hooks goes through:
         // `customize_gl` is the OpenGL customizer.
         #[cfg(feature = "xplm440")]
         contentType: xplm_sys::xplm_WindowContentTypeOpenGL as _,
     }
+}
+
+/// The delegate a callback's `refcon` names, or `None` - with a line to the log - if the
+/// pointer is null.
+///
+/// Every registration this module makes names a live box, so a null `refcon` can only be
+/// a bug in this crate rather than something a plugin can cause; reporting it beats
+/// dereferencing it. Each caller then answers the way a null slot would have, which is
+/// the one answer that cannot make the simulator's behaviour depend on our confusion.
+///
+/// # Safety
+///
+/// `refcon` must be the pointer this module registered for a `D` whose delegate is still
+/// alive. `Drop` runs the unregistering before the box is dropped, which is what keeps
+/// that true until X-Plane has the callbacks back.
+unsafe fn delegate_mut<'a, D: AvionicsDelegate>(
+    hook: &str,
+    refcon: *mut c_void,
+) -> Option<&'a mut D> {
+    if refcon.is_null() {
+        crate::debugln!("[avionics] {hook} callback arrived with a null refcon");
+        return None;
+    }
+    Some(unsafe { &mut *(refcon.cast::<D>()) })
 }
 
 /// The before/after draw callback of a customized built-in device.
@@ -978,15 +1191,10 @@ unsafe extern "C" fn builtin_draw_hook<D: BuiltinDraw>(
         crate::debugln!("[avionics] draw callback for unrecognized device id {device}");
         return BeforeDraw::LetXPlaneDraw.as_xplm();
     };
-    if refcon.is_null() {
-        // Every registration this module makes names a live box, so a null here is a bug
-        // in this crate rather than something a plugin can cause. Report it instead of
-        // dereferencing it.
-        crate::debugln!("[avionics] draw callback arrived with a null refcon");
+    let Some(delegate) = (unsafe { delegate_mut::<D>("draw", refcon) }) else {
         return BeforeDraw::LetXPlaneDraw.as_xplm();
-    }
+    };
 
-    let delegate = &mut *(refcon.cast::<D>());
     if is_before != 0 {
         delegate.before_draw(device).as_xplm()
     } else {
@@ -995,6 +1203,249 @@ unsafe extern "C" fn builtin_draw_hook<D: BuiltinDraw>(
         // return means something if the contract ever changes.
         BeforeDraw::LetXPlaneDraw.as_xplm()
     }
+}
+
+// ---- Input callbacks -------------------------------------------------
+//
+// X-Plane offers a device nine input slots in four argument shapes: four that take a
+// mouse status (screen and bezel, left and right button), two that take a wheel number
+// and a click count, two that take a position, and one that takes a raw keystroke. None
+// of them is told *which* slot X-Plane called - the slot is the only thing that says
+// whether a click was the screen's or the bezel's - so there is one trampoline per slot
+// and one dispatcher per shape.
+//
+// Each one is instantiated per delegate type, exactly like `builtin_draw_hook`, which is
+// what makes `refcon` a usable `*mut D`. Their safety contract is that hook's too: X-Plane
+// calls them on the main thread, with the arguments and `refcon` this module registered.
+
+/// The body of the four mouse trampolines: rebuild the click X-Plane's arguments
+/// describe, hand it to the hook `hook` names, and turn the answer into the SDK's `int`.
+///
+/// # Safety
+///
+/// `refcon` must be this module's pointer for a live `D`, as in [`delegate_mut`].
+unsafe fn dispatch_mouse<D: DeviceInput, F>(
+    hook: &str,
+    x: c_int,
+    y: c_int,
+    status: xplm_sys::XPLMMouseStatus,
+    refcon: *mut c_void,
+    call: F,
+) -> c_int
+where
+    F: FnOnce(&mut D, MouseEvent) -> EventDisposition,
+{
+    let Some(delegate) = (unsafe { delegate_mut::<D>(hook, refcon) }) else {
+        return EventDisposition::Propagate.as_xplm();
+    };
+    let Some(action) = MouseAction::from_xplm(status) else {
+        // A status outside down/drag/up is not one X-Plane sends, and there is no event
+        // to build from it. Propagating is the answer that cannot lose a click.
+        crate::debugln!(
+            "[avionics] {hook} called with a mouse status X-Plane never sends ({status})"
+        );
+        return EventDisposition::Propagate.as_xplm();
+    };
+    let event = MouseEvent::new(Point::from_xy(x, y), action);
+    call(delegate, event).as_xplm()
+}
+
+/// The body of the two wheel trampolines.
+///
+/// X-Plane numbers the axes instead of naming them - 0 is the vertical wheel, 1 the
+/// horizontal one, and only some mouse/OS combinations have the second - while this
+/// crate's [`ScrollEvent`] carries an amount per axis, so the number decides which field
+/// the click count lands in.
+///
+/// # Safety
+///
+/// `refcon` must be this module's pointer for a live `D`, as in [`delegate_mut`].
+unsafe fn dispatch_scroll<D: DeviceInput, F>(
+    hook: &str,
+    x: c_int,
+    y: c_int,
+    wheel: c_int,
+    clicks: c_int,
+    refcon: *mut c_void,
+    call: F,
+) -> c_int
+where
+    F: FnOnce(&mut D, ScrollEvent) -> EventDisposition,
+{
+    let Some(delegate) = (unsafe { delegate_mut::<D>(hook, refcon) }) else {
+        return EventDisposition::Propagate.as_xplm();
+    };
+    let (scroll_x, scroll_y) = if wheel == 0 { (0, clicks) } else { (clicks, 0) };
+    let event = ScrollEvent::new(Point::from_xy(x, y), scroll_x, scroll_y);
+    call(delegate, event).as_xplm()
+}
+
+/// The body of the two cursor trampolines: the delegate picks a cursor and X-Plane gets
+/// its status code.
+///
+/// # Safety
+///
+/// `refcon` must be this module's pointer for a live `D`, as in [`delegate_mut`].
+unsafe fn dispatch_cursor<D: DeviceInput, F>(
+    hook: &str,
+    x: c_int,
+    y: c_int,
+    refcon: *mut c_void,
+    call: F,
+) -> xplm_sys::XPLMCursorStatus
+where
+    F: FnOnce(&mut D, Point<i32>) -> Cursor,
+{
+    let Some(delegate) = (unsafe { delegate_mut::<D>(hook, refcon) }) else {
+        return Cursor::Default.as_xplm();
+    };
+    call(delegate, Point::from_xy(x, y)).as_xplm()
+}
+
+/// `screenTouchCallback`: a click inside the device's screen, answered by
+/// [`DeviceInput::screen_mouse`].
+unsafe extern "C" fn screen_mouse_hook<D: DeviceInput>(
+    x: c_int,
+    y: c_int,
+    status: xplm_sys::XPLMMouseStatus,
+    refcon: *mut c_void,
+) -> c_int {
+    unsafe { dispatch_mouse("screen_mouse", x, y, status, refcon, D::screen_mouse) }
+}
+
+/// `screenRightTouchCallback`: the right button in the screen, answered by
+/// [`DeviceInput::screen_right_mouse`].
+unsafe extern "C" fn screen_right_mouse_hook<D: DeviceInput>(
+    x: c_int,
+    y: c_int,
+    status: xplm_sys::XPLMMouseStatus,
+    refcon: *mut c_void,
+) -> c_int {
+    unsafe {
+        dispatch_mouse(
+            "screen_right_mouse",
+            x,
+            y,
+            status,
+            refcon,
+            D::screen_right_mouse,
+        )
+    }
+}
+
+/// `bezelClickCallback`: a click on the bezel, answered by [`DeviceInput::bezel_mouse`].
+unsafe extern "C" fn bezel_mouse_hook<D: DeviceInput>(
+    x: c_int,
+    y: c_int,
+    status: xplm_sys::XPLMMouseStatus,
+    refcon: *mut c_void,
+) -> c_int {
+    unsafe { dispatch_mouse("bezel_mouse", x, y, status, refcon, D::bezel_mouse) }
+}
+
+/// `bezelRightClickCallback`: the right button on the bezel, answered by
+/// [`DeviceInput::bezel_right_mouse`].
+unsafe extern "C" fn bezel_right_mouse_hook<D: DeviceInput>(
+    x: c_int,
+    y: c_int,
+    status: xplm_sys::XPLMMouseStatus,
+    refcon: *mut c_void,
+) -> c_int {
+    unsafe {
+        dispatch_mouse(
+            "bezel_right_mouse",
+            x,
+            y,
+            status,
+            refcon,
+            D::bezel_right_mouse,
+        )
+    }
+}
+
+/// `screenScrollCallback`: the wheel over the screen, answered by
+/// [`DeviceInput::screen_scroll`].
+unsafe extern "C" fn screen_scroll_hook<D: DeviceInput>(
+    x: c_int,
+    y: c_int,
+    wheel: c_int,
+    clicks: c_int,
+    refcon: *mut c_void,
+) -> c_int {
+    unsafe {
+        dispatch_scroll(
+            "screen_scroll",
+            x,
+            y,
+            wheel,
+            clicks,
+            refcon,
+            D::screen_scroll,
+        )
+    }
+}
+
+/// `bezelScrollCallback`: the wheel over the bezel, answered by
+/// [`DeviceInput::bezel_scroll`].
+unsafe extern "C" fn bezel_scroll_hook<D: DeviceInput>(
+    x: c_int,
+    y: c_int,
+    wheel: c_int,
+    clicks: c_int,
+    refcon: *mut c_void,
+) -> c_int {
+    unsafe { dispatch_scroll("bezel_scroll", x, y, wheel, clicks, refcon, D::bezel_scroll) }
+}
+
+/// `screenCursorCallback`: which cursor to show over the screen, answered by
+/// [`DeviceInput::screen_cursor`].
+unsafe extern "C" fn screen_cursor_hook<D: DeviceInput>(
+    x: c_int,
+    y: c_int,
+    refcon: *mut c_void,
+) -> xplm_sys::XPLMCursorStatus {
+    unsafe { dispatch_cursor("screen_cursor", x, y, refcon, D::screen_cursor) }
+}
+
+/// `bezelCursorCallback`: which cursor to show over the bezel, answered by
+/// [`DeviceInput::bezel_cursor`].
+unsafe extern "C" fn bezel_cursor_hook<D: DeviceInput>(
+    x: c_int,
+    y: c_int,
+    refcon: *mut c_void,
+) -> xplm_sys::XPLMCursorStatus {
+    unsafe { dispatch_cursor("bezel_cursor", x, y, refcon, D::bezel_cursor) }
+}
+
+/// `keyboardCallback`: a keystroke while the device's popup has keyboard focus, answered
+/// by [`DeviceInput::keyboard`].
+///
+/// The one slot without a twin, so this trampoline decodes its own arguments - the same
+/// decoding a plugin window's key callback does, and one more thing a shared type is worth
+/// for.
+unsafe extern "C" fn keyboard_hook<D: DeviceInput>(
+    key: c_char,
+    flags: xplm_sys::XPLMKeyFlags,
+    virtual_key: c_char,
+    refcon: *mut c_void,
+    losing_focus: c_int,
+) -> c_int {
+    let Some(delegate) = (unsafe { delegate_mut::<D>("keyboard", refcon) }) else {
+        return EventDisposition::Propagate.as_xplm();
+    };
+    let event = match KeyEvent::from_xplm(key, flags, virtual_key) {
+        Ok(event) => event,
+        // A keystroke this crate cannot name. X-Plane can still do something with it, so
+        // report it and let the simulator have it rather than swallowing it.
+        Err(error) => {
+            crate::debugln!("[avionics] keyboard callback received an unusable keystroke: {error}");
+            return EventDisposition::Propagate.as_xplm();
+        }
+    };
+    // Unlike a plugin window, which is never given the keystroke that takes focus away,
+    // a device does get that one and decides what to do with it - hence the flag rather
+    // than a skipped call.
+    delegate.keyboard(event, losing_focus != 0).as_xplm()
 }
 
 /// Takes keyboard focus away from whichever cockpit device has it, so keystrokes go

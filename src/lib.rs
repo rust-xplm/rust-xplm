@@ -39,6 +39,16 @@ mod internal;
 pub mod test_stubs;
 
 /// Cockpit devices: X-Plane's own avionics, and devices you create
+//
+// Held to Rust 2024's `unsafe_op_in_unsafe_fn` rule already (README convention #14):
+// every unsafe operation - including a call to another `unsafe fn` - is inside its own
+// `unsafe { }` block, even where this edition does not ask for one inside an `unsafe fn`
+// body. Denying the lint on the module is what keeps that true as the module grows; it
+// costs nothing today, because the blocks contain real unsafe operations and so are not
+// reported as redundant, and it means the module needs no edit when the crate's edition
+// moves. The rest of the crate still has 54 of these sites, which is a migration of its
+// own (see the README's deferred-lint-pass note).
+#[deny(unsafe_op_in_unsafe_fn)]
 pub mod avionics;
 /// Commands
 pub mod command;

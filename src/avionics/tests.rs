@@ -45,7 +45,7 @@
 //! delegates and constructors.
 
 use super::*;
-use std::os::raw::c_void;
+use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -91,15 +91,97 @@ static LAST_GEOMETRY_OS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
 static LAST_CUSTOMIZE: Mutex<Option<CustomizeCall>> = Mutex::new(None);
 /// Which delegate's draw hooks ran, as `"<delegate>:<pass>:<device>"`.
 static DRAW_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Which delegate's input hooks ran, as `"<delegate>:<hook>:<what was delivered>"`.
+static INPUT_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// A draw slot exactly as X-Plane receives it. Recorded as a callable pointer so a test
-/// can invoke the trampoline *through* the function pointer a registration installed.
+/// A callback slot exactly as X-Plane receives it. Recorded as a callable pointer so a
+/// test can invoke the trampoline *through* the function pointer a registration installed
+/// rather than by calling the Rust function, which is what makes the assertions about
+/// dispatch, argument decoding and `refcon` mean something.
 type DrawHook = Option<unsafe extern "C" fn(xplm_sys::XPLMDeviceID, c_int, *mut c_void) -> c_int>;
+/// The SDK's four click slots: screen and bezel, left button and right button.
+type MouseFn =
+    Option<unsafe extern "C" fn(c_int, c_int, xplm_sys::XPLMMouseStatus, *mut c_void) -> c_int>;
+/// The two wheel slots.
+type WheelFn = Option<unsafe extern "C" fn(c_int, c_int, c_int, c_int, *mut c_void) -> c_int>;
+/// The two cursor slots.
+type CursorFn =
+    Option<unsafe extern "C" fn(c_int, c_int, *mut c_void) -> xplm_sys::XPLMCursorStatus>;
+/// The keyboard slot.
+type KeyboardFn = Option<
+    unsafe extern "C" fn(c_char, xplm_sys::XPLMKeyFlags, c_char, *mut c_void, c_int) -> c_int,
+>;
+
+/// One recorded input slot, callable with the arguments X-Plane gives that shape. The
+/// four shapes are four variants because that is all the tests can know: nothing in a
+/// callback's arguments says which slot was called.
+#[derive(Copy, Clone)]
+enum InputSlot {
+    Mouse(unsafe extern "C" fn(c_int, c_int, xplm_sys::XPLMMouseStatus, *mut c_void) -> c_int),
+    Wheel(unsafe extern "C" fn(c_int, c_int, c_int, c_int, *mut c_void) -> c_int),
+    Cursor(unsafe extern "C" fn(c_int, c_int, *mut c_void) -> xplm_sys::XPLMCursorStatus),
+    Keyboard(
+        unsafe extern "C" fn(c_char, xplm_sys::XPLMKeyFlags, c_char, *mut c_void, c_int) -> c_int,
+    ),
+}
+
+impl InputSlot {
+    fn mouse(slot: MouseFn) -> Self {
+        InputSlot::Mouse(slot.expect("a customization registers all nine input slots"))
+    }
+
+    fn wheel(slot: WheelFn) -> Self {
+        InputSlot::Wheel(slot.expect("a customization registers all nine input slots"))
+    }
+
+    fn cursor(slot: CursorFn) -> Self {
+        InputSlot::Cursor(slot.expect("a customization registers all nine input slots"))
+    }
+
+    fn keyboard(slot: KeyboardFn) -> Self {
+        InputSlot::Keyboard(slot.expect("a customization registers all nine input slots"))
+    }
+
+    /// Calls the trampoline this slot holds the way X-Plane would, with arguments this
+    /// crate can name, and reports the answer as an `int` - which is what a cursor
+    /// status already is.
+    ///
+    /// # Safety
+    ///
+    /// `refcon` must be this registration's, i.e. point at a delegate that is still alive.
+    unsafe fn call_like_xplane(self, refcon: *mut c_void) -> i32 {
+        match self {
+            InputSlot::Mouse(hook) => unsafe { hook(3, 4, xplm_sys::xplm_MouseDown as _, refcon) },
+            InputSlot::Wheel(hook) => unsafe { hook(3, 4, 0, 1, refcon) },
+            InputSlot::Cursor(hook) => unsafe { hook(3, 4, refcon) },
+            InputSlot::Keyboard(hook) => unsafe {
+                hook(
+                    b'a' as c_char,
+                    xplm_sys::xplm_DownFlag as _,
+                    xplm_sys::XPLM_VK_A as c_char,
+                    refcon,
+                    0,
+                )
+            },
+        }
+    }
+
+    /// The answer a *null* slot of this shape gives X-Plane: the event is not ours, and
+    /// the cursor is X-Plane's to choose. Every input hook's default must produce exactly
+    /// this, or registering a callback for a delegate that handles no input would change
+    /// how the simulator behaves.
+    fn neutral(self) -> i32 {
+        match self {
+            InputSlot::Cursor(_) => xplm_sys::xplm_CursorDefault as i32,
+            _ => 0,
+        }
+    }
+}
 
 /// A registration's arguments, with the slots that matter for assertions.
 ///
 /// `refcon` is a `usize` rather than a pointer because this lives in a `Mutex` and a raw
-/// pointer is not `Send`; function pointers are, so the draw slots stay callable.
+/// pointer is not `Send`; function pointers are, so the callback slots stay callable.
 #[derive(Copy, Clone)]
 struct CustomizeCall {
     struct_size: c_int,
@@ -107,12 +189,62 @@ struct CustomizeCall {
     before: DrawHook,
     after: DrawHook,
     refcon: usize,
-    /// How many of the SDK's nine input slots were non-null. A draw-only delegate has
-    /// no input callbacks to register, so none of them may be filled: a stray pointer
-    /// here is a callback X-Plane would call with nothing behind it.
-    filled_input_slots: usize,
+    // The SDK's nine input slots, under the names it gives them: a callback is not told
+    // which slot called it, so a test has to call back through the particular slot it is
+    // testing to see which hook the trampoline reaches.
+    bezel_click: MouseFn,
+    bezel_right_click: MouseFn,
+    bezel_scroll: WheelFn,
+    bezel_cursor: CursorFn,
+    screen_touch: MouseFn,
+    screen_right_touch: MouseFn,
+    screen_scroll: WheelFn,
+    screen_cursor: CursorFn,
+    keyboard: KeyboardFn,
     #[cfg(feature = "xplm440")]
     content_type: xplm_sys::XPLMWindowContentType,
+}
+
+impl CustomizeCall {
+    /// The nine input slots, named for the `DeviceInput` hook each one answers.
+    fn input_slots(&self) -> [(&'static str, InputSlot); 9] {
+        [
+            ("screen_mouse", InputSlot::mouse(self.screen_touch)),
+            (
+                "screen_right_mouse",
+                InputSlot::mouse(self.screen_right_touch),
+            ),
+            ("bezel_mouse", InputSlot::mouse(self.bezel_click)),
+            (
+                "bezel_right_mouse",
+                InputSlot::mouse(self.bezel_right_click),
+            ),
+            ("screen_scroll", InputSlot::wheel(self.screen_scroll)),
+            ("bezel_scroll", InputSlot::wheel(self.bezel_scroll)),
+            ("screen_cursor", InputSlot::cursor(self.screen_cursor)),
+            ("bezel_cursor", InputSlot::cursor(self.bezel_cursor)),
+            ("keyboard", InputSlot::keyboard(self.keyboard)),
+        ]
+    }
+
+    /// How many of the nine input slots were non-null. A slot left null here is one X-Plane
+    /// would never ask us about.
+    fn filled_input_slots(&self) -> usize {
+        [
+            self.bezel_click.is_some(),
+            self.bezel_right_click.is_some(),
+            self.bezel_scroll.is_some(),
+            self.bezel_cursor.is_some(),
+            self.screen_touch.is_some(),
+            self.screen_right_touch.is_some(),
+            self.screen_scroll.is_some(),
+            self.screen_cursor.is_some(),
+            self.keyboard.is_some(),
+        ]
+        .iter()
+        .filter(|filled| **filled)
+        .count()
+    }
 }
 
 fn serialized() -> MutexGuard<'static, ()> {
@@ -166,6 +298,7 @@ fn reset() {
     *record(&LAST_GEOMETRY_OS) = None;
     *record(&LAST_CUSTOMIZE) = None;
     record(&DRAW_EVENTS).clear();
+    record(&INPUT_EVENTS).clear();
     SCRIPT_BOUND.store(0, Ordering::SeqCst);
     SCRIPT_POPUP_VISIBLE.store(0, Ordering::SeqCst);
     SCRIPT_POPPED_OUT.store(0, Ordering::SeqCst);
@@ -197,24 +330,21 @@ pub unsafe extern "C" fn XPLMRegisterAvionicsCallbacksEx(
 ) -> xplm_sys::XPLMAvionicsID {
     record(&CALLS).push("XPLMRegisterAvionicsCallbacksEx");
     let params = unsafe { &*in_params };
-    let input_slots = [
-        params.bezelClickCallback.is_some(),
-        params.bezelRightClickCallback.is_some(),
-        params.bezelScrollCallback.is_some(),
-        params.bezelCursorCallback.is_some(),
-        params.screenTouchCallback.is_some(),
-        params.screenRightTouchCallback.is_some(),
-        params.screenScrollCallback.is_some(),
-        params.screenCursorCallback.is_some(),
-        params.keyboardCallback.is_some(),
-    ];
     *record(&LAST_CUSTOMIZE) = Some(CustomizeCall {
         struct_size: params.structSize,
         device_id: params.deviceId,
         before: params.drawCallbackBefore,
         after: params.drawCallbackAfter,
         refcon: params.refcon as usize,
-        filled_input_slots: input_slots.iter().filter(|filled| **filled).count(),
+        bezel_click: params.bezelClickCallback,
+        bezel_right_click: params.bezelRightClickCallback,
+        bezel_scroll: params.bezelScrollCallback,
+        bezel_cursor: params.bezelCursorCallback,
+        screen_touch: params.screenTouchCallback,
+        screen_right_touch: params.screenRightTouchCallback,
+        screen_scroll: params.screenScrollCallback,
+        screen_cursor: params.screenCursorCallback,
+        keyboard: params.keyboardCallback,
         #[cfg(feature = "xplm440")]
         content_type: params.contentType,
     });
@@ -752,6 +882,10 @@ impl BuiltinDraw for Recorder {
     }
 }
 
+// No input hook is overridden, which is exactly what a delegate that only draws does.
+// `a_delegate_that_overrides_no_input_gives_x_plane_its_own_answer` is about this impl.
+impl DeviceInput for Recorder {}
+
 /// Customizes `device` with `recorder`, with the stubs scripted to accept the
 /// registration.
 fn customize_with(
@@ -832,8 +966,9 @@ fn a_customization_fills_only_the_requested_draw_slots() {
         "an unrequested pass must stay a null slot, not a callback that does nothing"
     );
     assert_eq!(
-        call.filled_input_slots, 0,
-        "a delegate that cannot handle input must not have input registered for it"
+        call.filled_input_slots(),
+        9,
+        "a customization answers all nine input callbacks, because its delegate can"
     );
     assert_ne!(
         call.refcon, 0,
@@ -871,6 +1006,29 @@ fn a_customization_fills_only_the_requested_draw_slots() {
     assert!(call.after.is_some(), "the after pass was requested");
     assert_eq!(call.device_id, DeviceId::Mcdu2.as_xplm());
     drop(after_only);
+
+    // And neither pass: that is a customization on input alone, which is a real
+    // registration rather than a wasted one.
+    let input_only = customize_with(
+        DeviceId::PrimusMfd1,
+        Recorder {
+            name: "probe",
+            answer: BeforeDraw::default(),
+        },
+        false,
+        false,
+    );
+    let call = captured_customize();
+    assert!(
+        call.before.is_none() && call.after.is_none(),
+        "neither draw pass was requested"
+    );
+    assert_eq!(
+        call.filled_input_slots(),
+        9,
+        "no draw pass means an input-only customization, not a null registration"
+    );
+    drop(input_only);
 }
 
 #[test]
@@ -1062,6 +1220,530 @@ fn an_argument_we_cannot_name_reaches_no_delegate() {
     drop(avionics);
 }
 
+// ---- Input hooks on a customized device ------------------------------
+
+/// A point the way these tests write one: `(12,34)`.
+fn at(position: Point<i32>) -> String {
+    format!("({},{})", position.x(), position.y())
+}
+
+/// A delegate that records every input hook X-Plane reaches and answers from a script, so
+/// both halves of a callback can be asserted: what it was given, and what it sent back.
+/// Its draw hooks are the trait defaults, which makes it the mirror image of `Recorder`.
+#[derive(Default)]
+struct Listener {
+    name: &'static str,
+    answer: EventDisposition,
+    pointer: Cursor,
+}
+
+impl BuiltinDraw for Listener {}
+
+impl DeviceInput for Listener {
+    fn screen_mouse(&mut self, event: MouseEvent) -> EventDisposition {
+        record(&INPUT_EVENTS).push(format!(
+            "{}:screen_mouse:{:?}@{}",
+            self.name,
+            event.action(),
+            at(event.position())
+        ));
+        self.answer
+    }
+
+    fn screen_right_mouse(&mut self, event: MouseEvent) -> EventDisposition {
+        record(&INPUT_EVENTS).push(format!(
+            "{}:screen_right_mouse:{:?}@{}",
+            self.name,
+            event.action(),
+            at(event.position())
+        ));
+        self.answer
+    }
+
+    fn bezel_mouse(&mut self, event: MouseEvent) -> EventDisposition {
+        record(&INPUT_EVENTS).push(format!(
+            "{}:bezel_mouse:{:?}@{}",
+            self.name,
+            event.action(),
+            at(event.position())
+        ));
+        self.answer
+    }
+
+    fn bezel_right_mouse(&mut self, event: MouseEvent) -> EventDisposition {
+        record(&INPUT_EVENTS).push(format!(
+            "{}:bezel_right_mouse:{:?}@{}",
+            self.name,
+            event.action(),
+            at(event.position())
+        ));
+        self.answer
+    }
+
+    fn screen_scroll(&mut self, event: ScrollEvent) -> EventDisposition {
+        record(&INPUT_EVENTS).push(format!(
+            "{}:screen_scroll:x={} y={}@{}",
+            self.name,
+            event.scroll_x(),
+            event.scroll_y(),
+            at(event.position())
+        ));
+        self.answer
+    }
+
+    fn bezel_scroll(&mut self, event: ScrollEvent) -> EventDisposition {
+        record(&INPUT_EVENTS).push(format!(
+            "{}:bezel_scroll:x={} y={}@{}",
+            self.name,
+            event.scroll_x(),
+            event.scroll_y(),
+            at(event.position())
+        ));
+        self.answer
+    }
+
+    fn screen_cursor(&mut self, position: Point<i32>) -> Cursor {
+        record(&INPUT_EVENTS).push(format!("{}:screen_cursor:{}", self.name, at(position)));
+        self.pointer
+    }
+
+    fn bezel_cursor(&mut self, position: Point<i32>) -> Cursor {
+        record(&INPUT_EVENTS).push(format!("{}:bezel_cursor:{}", self.name, at(position)));
+        self.pointer
+    }
+
+    fn keyboard(&mut self, event: KeyEvent, losing_focus: bool) -> EventDisposition {
+        record(&INPUT_EVENTS).push(format!(
+            "{}:keyboard:{:?} char={:?} losing={}",
+            self.name,
+            event.key(),
+            event.char(),
+            losing_focus
+        ));
+        self.answer
+    }
+}
+
+/// Customizes `device` with a `Listener`, with the answers a delegate gives scripted
+/// rather than defaulted.
+fn listening_with(
+    device: DeviceId,
+    name: &'static str,
+    answer: EventDisposition,
+    pointer: Cursor,
+) -> Avionics<SimCustomized, OpenGl> {
+    *record(&SCRIPT_HANDLE) = Some(fake_handle() as usize);
+    Avionics::customize_gl(
+        &CustomizeOptions {
+            device,
+            draw_before: true,
+            draw_after: true,
+        },
+        Listener {
+            name,
+            answer,
+            pointer,
+        },
+    )
+    .expect("stubbed registration should be accepted")
+}
+
+/// The same, with every answer the trait default.
+fn listening(device: DeviceId, name: &'static str) -> Avionics<SimCustomized, OpenGl> {
+    listening_with(device, name, EventDisposition::default(), Cursor::default())
+}
+
+#[test]
+fn every_input_slot_gets_its_own_function() {
+    let _guard = serialized();
+    reset();
+    let avionics = customized(DeviceId::Mcdu1, "probe");
+    let call = captured_customize();
+
+    // The two draw slots may share one function, because that callback is told which pass
+    // X-Plane is calling it for. No input callback is told which slot called it, so these
+    // must not: four identical pointers would deliver screen, bezel and both buttons to
+    // whichever hook happened to be compiled first.
+    assert_eq!(
+        call.before.map(|hook| hook as usize),
+        call.after.map(|hook| hook as usize),
+        "one trampoline serves both draw passes, since the flag says which is meant"
+    );
+    let mut addresses: Vec<usize> = [
+        call.screen_touch
+            .map(|hook| hook as usize)
+            .expect("screen_mouse registered"),
+        call.screen_right_touch
+            .map(|hook| hook as usize)
+            .expect("screen_right_mouse registered"),
+        call.bezel_click
+            .map(|hook| hook as usize)
+            .expect("bezel_mouse registered"),
+        call.bezel_right_click
+            .map(|hook| hook as usize)
+            .expect("bezel_right_mouse registered"),
+        call.screen_scroll
+            .map(|hook| hook as usize)
+            .expect("screen_scroll registered"),
+        call.bezel_scroll
+            .map(|hook| hook as usize)
+            .expect("bezel_scroll registered"),
+        call.screen_cursor
+            .map(|hook| hook as usize)
+            .expect("screen_cursor registered"),
+        call.bezel_cursor
+            .map(|hook| hook as usize)
+            .expect("bezel_cursor registered"),
+        call.keyboard
+            .map(|hook| hook as usize)
+            .expect("keyboard registered"),
+    ]
+    .into_iter()
+    .collect();
+    let registered = addresses.len();
+    addresses.sort_unstable();
+    addresses.dedup();
+    assert_eq!(
+        addresses.len(),
+        registered,
+        "each input slot needs its own function: X-Plane never says which slot it called"
+    );
+    drop(avionics);
+}
+
+#[test]
+fn each_mouse_slot_reaches_its_own_hook() {
+    let _guard = serialized();
+    reset();
+    let avionics = listening(DeviceId::Mcdu1, "probe");
+    let call = captured_customize();
+    let refcon = call.refcon as *mut c_void;
+
+    let slots = [
+        (call.screen_touch, "screen_mouse"),
+        (call.screen_right_touch, "screen_right_mouse"),
+        (call.bezel_click, "bezel_mouse"),
+        (call.bezel_right_click, "bezel_right_mouse"),
+    ];
+    for (slot, hook) in slots {
+        record(&INPUT_EVENTS).clear();
+        let down = slot.expect("a customization registers all nine input slots");
+        let returned = unsafe { down(12, 34, xplm_sys::xplm_MouseDown as _, refcon) };
+        assert_eq!(
+            *record(&INPUT_EVENTS),
+            vec![format!("probe:{hook}:Down@(12,34)")],
+            "{hook} must be reached by its own slot and by no other"
+        );
+        assert_eq!(
+            returned, 0,
+            "{hook}'s default answer must be X-Plane's false: the event is not ours"
+        );
+    }
+
+    // The three statuses X-Plane sends become the three actions a delegate can ask about.
+    for (status, action) in [
+        (xplm_sys::xplm_MouseDown, "Down"),
+        (xplm_sys::xplm_MouseDrag, "Drag"),
+        (xplm_sys::xplm_MouseUp, "Up"),
+    ] {
+        record(&INPUT_EVENTS).clear();
+        let touch = call
+            .screen_touch
+            .expect("a customization registers all nine input slots");
+        unsafe { touch(1, 2, status as _, refcon) };
+        assert_eq!(
+            *record(&INPUT_EVENTS),
+            vec![format!("probe:screen_mouse:{action}@(1,2)")],
+            "the status must reach the hook as the action it names"
+        );
+    }
+    drop(avionics);
+}
+
+#[test]
+fn an_input_hook_reaches_the_delegate_that_registered_it() {
+    let _guard = serialized();
+    reset();
+    let first = listening(DeviceId::Mcdu1, "first");
+    let first_call = captured_customize();
+    let second = listening(DeviceId::Gns530_1, "second");
+    let second_call = captured_customize();
+
+    // Both registrations installed the same instantiated trampoline, so as for the draw
+    // hooks the only thing that can tell these two delegates apart is the refcon.
+    let first_touch = first_call
+        .screen_touch
+        .expect("a customization registers all nine input slots");
+    let second_touch = second_call
+        .screen_touch
+        .expect("a customization registers all nine input slots");
+
+    unsafe {
+        first_touch(
+            1,
+            1,
+            xplm_sys::xplm_MouseDown as _,
+            first_call.refcon as *mut c_void,
+        )
+    };
+    assert_eq!(
+        *record(&INPUT_EVENTS),
+        vec!["first:screen_mouse:Down@(1,1)".to_string()],
+        "the first registration must reach its own delegate"
+    );
+
+    record(&INPUT_EVENTS).clear();
+    unsafe {
+        second_touch(
+            1,
+            1,
+            xplm_sys::xplm_MouseDown as _,
+            second_call.refcon as *mut c_void,
+        )
+    };
+    assert_eq!(
+        *record(&INPUT_EVENTS),
+        vec!["second:screen_mouse:Down@(1,1)".to_string()],
+        "and the second must not reach the first's delegate"
+    );
+    drop(first);
+    drop(second);
+}
+
+#[test]
+fn a_consumed_event_is_x_planes_true() {
+    let _guard = serialized();
+    reset();
+    let avionics = listening_with(
+        DeviceId::Gns530_1,
+        "probe",
+        EventDisposition::Consume,
+        Cursor::default(),
+    );
+    let call = captured_customize();
+    let refcon = call.refcon as *mut c_void;
+
+    // The polarity is the thing most likely to be got backwards here: these callbacks
+    // return true to consume, and one wrong answer makes every click double up.
+    let touch = call
+        .screen_touch
+        .expect("a customization registers all nine input slots");
+    assert_eq!(
+        unsafe { touch(0, 0, xplm_sys::xplm_MouseUp as _, refcon) },
+        1,
+        "a consumed click must reach X-Plane as its true"
+    );
+
+    let scroll = call
+        .bezel_scroll
+        .expect("a customization registers all nine input slots");
+    assert_eq!(
+        unsafe { scroll(0, 0, 0, 1, refcon) },
+        1,
+        "a consumed wheel notch must reach X-Plane as its true"
+    );
+
+    let key = call
+        .keyboard
+        .expect("a customization registers all nine input slots");
+    assert_eq!(
+        unsafe {
+            key(
+                b'a' as c_char,
+                xplm_sys::xplm_DownFlag as _,
+                xplm_sys::XPLM_VK_A as c_char,
+                refcon,
+                0,
+            )
+        },
+        1,
+        "a consumed keystroke must reach X-Plane as its true"
+    );
+    drop(avionics);
+}
+
+#[test]
+fn the_scroll_trampoline_maps_the_axis() {
+    let _guard = serialized();
+    reset();
+    let avionics = listening(DeviceId::Cdu739_1, "probe");
+    let call = captured_customize();
+    let refcon = call.refcon as *mut c_void;
+
+    // X-Plane numbers the axes instead of naming them: 0 is the vertical wheel, 1 the
+    // horizontal one. Which field the click count lands in is exactly the mapping a
+    // caller would otherwise have to second-guess, so it is pinned per slot.
+    for (slot, hook) in [
+        (call.screen_scroll, "screen_scroll"),
+        (call.bezel_scroll, "bezel_scroll"),
+    ] {
+        let wheel = slot.expect("a customization registers all nine input slots");
+        for (axis, expected) in [(0, "x=0 y=3"), (1, "x=3 y=0")] {
+            record(&INPUT_EVENTS).clear();
+            let returned = unsafe { wheel(5, 6, axis, 3, refcon) };
+            assert_eq!(
+                *record(&INPUT_EVENTS),
+                vec![format!("probe:{hook}:{expected}@(5,6)")],
+                "wheel {axis} must arrive as {expected}: X-Plane says the axis only by number"
+            );
+            assert_eq!(returned, 0, "{hook}'s default answer is to propagate");
+        }
+    }
+    drop(avionics);
+}
+
+#[test]
+fn the_cursor_slots_report_the_delegates_cursor() {
+    let _guard = serialized();
+    reset();
+    let avionics = listening_with(
+        DeviceId::Cdu739_1,
+        "probe",
+        EventDisposition::default(),
+        Cursor::None,
+    );
+    let call = captured_customize();
+    let refcon = call.refcon as *mut c_void;
+
+    for (slot, hook) in [
+        (call.screen_cursor, "screen_cursor"),
+        (call.bezel_cursor, "bezel_cursor"),
+    ] {
+        record(&INPUT_EVENTS).clear();
+        let over = slot.expect("a customization registers all nine input slots");
+        assert_eq!(
+            unsafe { over(7, 8, refcon) },
+            xplm_sys::xplm_CursorHidden as xplm_sys::XPLMCursorStatus,
+            "the cursor the delegate chose must reach X-Plane as X-Plane's own code"
+        );
+        assert_eq!(
+            *record(&INPUT_EVENTS),
+            vec![format!("probe:{hook}:(7,8)")],
+            "{hook} must see where the pointer is, since that is all it has to go on"
+        );
+    }
+    drop(avionics);
+}
+
+#[test]
+fn the_keyboard_trampoline_decodes_the_keystroke_and_the_focus_flag() {
+    let _guard = serialized();
+    reset();
+    let avionics = listening(DeviceId::Mcdu1, "probe");
+    let call = captured_customize();
+    let key = call
+        .keyboard
+        .expect("a customization registers all nine input slots");
+    let refcon = call.refcon as *mut c_void;
+
+    // The same decoding a plugin window's key callback does - which is what sharing
+    // `KeyEvent` is for - plus the flag that says this is the last keystroke before
+    // X-Plane takes the keyboard back. A window never sees that one; a device must.
+    for (losing_focus, expected) in [(0, false), (1, true)] {
+        record(&INPUT_EVENTS).clear();
+        let returned = unsafe {
+            key(
+                b'a' as c_char,
+                xplm_sys::xplm_DownFlag as _,
+                xplm_sys::XPLM_VK_A as c_char,
+                refcon,
+                losing_focus,
+            )
+        };
+        assert_eq!(
+            *record(&INPUT_EVENTS),
+            vec![format!("probe:keyboard:A char=Some('a') losing={expected}")],
+            "the keystroke must arrive decoded and {expected} must be what losing_focus said"
+        );
+        assert_eq!(returned, 0, "the default keyboard answer is to propagate");
+    }
+    drop(avionics);
+}
+
+#[test]
+fn a_delegate_that_overrides_no_input_gives_x_plane_its_own_answer() {
+    let _guard = serialized();
+    reset();
+    // `Recorder` implements `DeviceInput` without overriding one hook, which is what every
+    // delegate that only draws does. Since a customization registers all nine callbacks
+    // anyway, each of these answers must be exactly what X-Plane got before this plugin
+    // existed - otherwise drawing over a device would silently take over its input.
+    let avionics = customized(DeviceId::Mcdu1, "probe");
+    let call = captured_customize();
+    let refcon = call.refcon as *mut c_void;
+
+    for (name, slot) in call.input_slots() {
+        assert_eq!(
+            unsafe { slot.call_like_xplane(refcon) },
+            slot.neutral(),
+            "{name} must answer for a delegate that has no opinion the way a null slot does"
+        );
+    }
+    assert!(
+        record(&DRAW_EVENTS).is_empty(),
+        "an input callback must not reach a draw hook, got {:?}",
+        record(&DRAW_EVENTS)
+    );
+    drop(avionics);
+}
+
+#[test]
+fn an_unusable_input_argument_reaches_no_delegate() {
+    let _guard = serialized();
+    reset();
+    let avionics = listening(DeviceId::Mcdu1, "probe");
+    let call = captured_customize();
+
+    // A null `refcon` can only be this crate's own bug, and no slot may dereference it:
+    // every one reports it and falls back to X-Plane's own answer.
+    for (name, slot) in call.input_slots() {
+        assert_eq!(
+            unsafe { slot.call_like_xplane(std::ptr::null_mut()) },
+            slot.neutral(),
+            "a null refcon must not reach a delegate through {name}"
+        );
+    }
+    assert!(
+        record(&INPUT_EVENTS).is_empty(),
+        "no slot may reach a delegate on a null refcon, got {:?}",
+        record(&INPUT_EVENTS)
+    );
+
+    // A mouse status outside down/drag/up is not one X-Plane sends, and there is no event
+    // to build from it - the click goes to X-Plane rather than being swallowed.
+    let touch = call
+        .screen_touch
+        .expect("a customization registers all nine input slots");
+    assert_eq!(
+        unsafe { touch(1, 1, 99, call.refcon as *mut c_void) },
+        0,
+        "an unknown mouse status must propagate rather than consume a click"
+    );
+
+    // And a keystroke this crate cannot name: neither up nor down, then an unrecognized
+    // virtual key. X-Plane can still do something with either.
+    let key = call
+        .keyboard
+        .expect("a customization registers all nine input slots");
+    let refcon = call.refcon as *mut c_void;
+    assert_eq!(
+        unsafe { key(b'a' as c_char, 0, xplm_sys::XPLM_VK_A as c_char, refcon, 0) },
+        0,
+        "a keystroke with no direction flag must propagate"
+    );
+    assert_eq!(
+        unsafe { key(b'?' as c_char, xplm_sys::xplm_DownFlag as _, 0, refcon, 0,) },
+        0,
+        "an unrecognized virtual key must propagate"
+    );
+    assert!(
+        record(&INPUT_EVENTS).is_empty(),
+        "neither unusable argument may reach a delegate, got {:?}",
+        record(&INPUT_EVENTS)
+    );
+    drop(avionics);
+}
+
 #[test]
 fn dropping_a_customized_handle_unregisters_rather_than_destroys() {
     let _guard = serialized();
@@ -1074,7 +1756,8 @@ fn dropping_a_customized_handle_unregisters_rather_than_destroys() {
     assert_eq!(
         calls(),
         vec!["XPLMUnregisterAvionicsCallbacks"],
-        "a customized handle releases exactly the callbacks it registered, and must          never call XPLMDestroyAvionics - the device belongs to X-Plane"
+        "a customized handle releases exactly the callbacks it registered, and must \
+         never call XPLMDestroyAvionics - the device belongs to X-Plane"
     );
     assert_eq!(
         last_handle(),

@@ -9,7 +9,7 @@ use xplm_sys;
 use super::geometry::{Point, Rect};
 use super::internal::SameThread;
 
-/// Cursor states that windows can apply
+/// Cursor states that windows and cockpit devices can apply
 #[derive(Debug, Default, Copy, Clone, Hash, Eq, PartialEq)]
 pub enum Cursor {
     /// X-Plane draws the default cursor
@@ -23,7 +23,7 @@ pub enum Cursor {
 
 impl Cursor {
     /// Converts this cursor into an XPLMCursorStatus
-    fn as_xplm(&self) -> xplm_sys::XPLMCursorStatus {
+    pub(crate) fn as_xplm(&self) -> xplm_sys::XPLMCursorStatus {
         match *self {
             Cursor::Default => xplm_sys::xplm_CursorDefault as xplm_sys::XPLMCursorStatus,
             Cursor::Arrow => xplm_sys::xplm_CursorArrow as xplm_sys::XPLMCursorStatus,
@@ -679,7 +679,10 @@ pub struct KeyEvent {
 
 impl KeyEvent {
     /// Creates a key event from XPLM key information
-    fn from_xplm(
+    ///
+    /// Crate-internal: `window` and `avionics` both receive these arguments and decode
+    /// them the same way, and only the callback around them differs.
+    pub(crate) fn from_xplm(
         key: c_char,
         flags: xplm_sys::XPLMKeyFlags,
         virtual_key: c_char,
@@ -743,8 +746,11 @@ impl KeyEvent {
 }
 
 /// Key event creation error
+///
+/// Crate-internal because [`KeyEvent::from_xplm`] is: it says what made a keystroke
+/// undecodable, whichever callback family was trying to decode it.
 #[derive(thiserror::Error, Debug)]
-enum KeyEventError {
+pub(crate) enum KeyEventError {
     #[error("Unexpected key flags {0:b}")]
     InvalidFlags(xplm_sys::XPLMKeyFlags),
 
@@ -764,7 +770,7 @@ pub enum MouseAction {
 }
 
 impl MouseAction {
-    fn from_xplm(status: xplm_sys::XPLMMouseStatus) -> Option<MouseAction> {
+    pub(crate) fn from_xplm(status: xplm_sys::XPLMMouseStatus) -> Option<MouseAction> {
         if status == xplm_sys::xplm_MouseDown as xplm_sys::XPLMMouseStatus {
             Some(MouseAction::Down)
         } else if status == xplm_sys::xplm_MouseDrag as xplm_sys::XPLMMouseStatus {
@@ -778,9 +784,15 @@ impl MouseAction {
 }
 
 /// A mouse event
+///
+/// Which coordinate space [`MouseEvent::position`] is in depends on the API that
+/// delivered it: a plugin window's delegate gets the global X-Plane main-window space,
+/// a cockpit device's [`DeviceInput`](crate::avionics::DeviceInput) hook gets that
+/// device's own space. The event itself cannot tell the two apart, so the hook that
+/// received it is what says.
 #[derive(Debug)]
 pub struct MouseEvent {
-    /// The position of the mouse, in global window coordinates
+    /// The position of the mouse, in the coordinate space of whoever delivered the event
     position: Point<i32>,
     /// The action of the mouse
     action: MouseAction,
@@ -788,11 +800,12 @@ pub struct MouseEvent {
 
 impl MouseEvent {
     /// Creates a new event
-    fn new(position: Point<i32>, action: MouseAction) -> Self {
+    pub(crate) fn new(position: Point<i32>, action: MouseAction) -> Self {
         MouseEvent { position, action }
     }
-    /// Returns the position of the mouse, in global coordinates relative to the X-Plane
-    /// main window
+    /// Returns the position of the mouse, in the coordinate space of the callback this
+    /// event came from - the global X-Plane main-window space for a plugin window, the
+    /// device's own space for a cockpit device
     pub fn position(&self) -> Point<i32> {
         self.position
     }
@@ -803,9 +816,12 @@ impl MouseEvent {
 }
 
 /// A scroll event
+///
+/// [`ScrollEvent::position`] is in the coordinate space of the callback that delivered
+/// it, as for [`MouseEvent`].
 #[derive(Debug, Clone)]
 pub struct ScrollEvent {
-    /// The position of the mouse, in global window coordinates
+    /// The position of the mouse, in the coordinate space of whoever delivered the event
     position: Point<i32>,
     /// The amount of scroll in the X direction
     scroll_x: i32,
@@ -815,15 +831,15 @@ pub struct ScrollEvent {
 
 impl ScrollEvent {
     /// Creates a new event
-    fn new(position: Point<i32>, scroll_x: i32, scroll_y: i32) -> Self {
+    pub(crate) fn new(position: Point<i32>, scroll_x: i32, scroll_y: i32) -> Self {
         ScrollEvent {
             position,
             scroll_x,
             scroll_y,
         }
     }
-    /// Returns the position of the mouse, in global coordinates relative to the X-Plane
-    /// main window
+    /// Returns the position of the mouse, in the coordinate space of the callback this
+    /// event came from - see [`MouseEvent::position`]
     pub fn position(&self) -> Point<i32> {
         self.position
     }
