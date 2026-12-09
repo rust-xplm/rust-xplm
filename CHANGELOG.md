@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* Added `DeviceId::Mcdu3`, X-Plane's third Airbus MCDU, which the SDK did not enumerate
+  until 4.3 and which is therefore numbered 24 rather than following the pilot's and
+  copilot's units. `DeviceId::ALL` includes it on an `xplm430` build and leaves it out
+  below that, because a device the compiled features cannot name is not a device a handle
+  can exist for; reading an id back from a callback on a pre-4.3 build reports it as
+  unknown for the same reason.
 * Added `Avionics::create_gl`, which makes a cockpit device of the plugin's own instead of
   drawing over one of X-Plane's. `ScreenCreateOptions` says how big its screen and bezel
   are (`geometry::Size` is new for extents X-Plane measures rather than places), what id

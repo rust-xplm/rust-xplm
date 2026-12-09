@@ -700,6 +700,11 @@ fn device_ids_carry_the_sdk_enumeration() {
         (DeviceId::PrimusRmu2, 17),
         (DeviceId::Mcdu1, 18),
         (DeviceId::Mcdu2, 19),
+        // The 4.3 addition, and the reason `24` follows `19`: asserted as a value rather
+        // than a successor, because a device filling that gap later is exactly what a
+        // `last + 1` would get wrong.
+        #[cfg(feature = "xplm430")]
+        (DeviceId::Mcdu3, 24),
     ];
     for (id, value) in expected {
         assert_eq!(*id as i32, *value, "{id:?} discriminant");
@@ -718,10 +723,46 @@ fn device_ids_carry_the_sdk_enumeration() {
 }
 
 #[test]
+fn the_third_mcdu_exists_only_on_a_build_with_the_feature_that_declares_it() {
+    // X-Plane added the third Airbus MCDU in 4.3, so this is the one device whose Rust
+    // name depends on this crate's features rather than on the simulator - and the case
+    // that decides what `ALL` means, since a feature set is a compile-time promise.
+    #[cfg(feature = "xplm430")]
+    {
+        // Against the SDK's own constant rather than the literal the test above uses:
+        // the point here is that this variant *is* `xplm_device_MCDU_3`, not merely a
+        // variant that happens to be 24.
+        assert_eq!(
+            DeviceId::Mcdu3.as_xplm(),
+            xplm_sys::xplm_device_MCDU_3 as xplm_sys::XPLMDeviceID,
+            "the id is the SDK's constant, not ours to count"
+        );
+        assert_eq!(
+            DeviceId::from_xplm(24),
+            Some(DeviceId::Mcdu3),
+            "4.3's newest device must survive the round trip like any other"
+        );
+    }
+    #[cfg(not(feature = "xplm430"))]
+    {
+        assert_eq!(
+            DeviceId::from_xplm(24),
+            None,
+            "a device this build was not compiled to know is not a device"
+        );
+        assert!(
+            DeviceId::ALL.iter().all(|device| device.as_xplm() != 24),
+            "`ALL` must not list a device this build cannot name"
+        );
+    }
+}
+
+#[test]
 fn a_device_id_outside_the_enumeration_is_none() {
     // 23 is a hole X-Plane itself leaves (the Airbus MCDU 3 is 24, not 20), so an
     // in-range value genuinely can name nothing, and a made-up high value must not
-    // wrap into a real device either.
+    // wrap into a real device either. The 4.3 device is the test above's business;
+    // every value here stays a hole whatever the features.
     assert_eq!(DeviceId::from_xplm(23), None);
     assert_eq!(DeviceId::from_xplm(-1), None);
     assert_eq!(DeviceId::from_xplm(1000), None);

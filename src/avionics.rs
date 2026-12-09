@@ -118,8 +118,10 @@
 //!
 //! # Feature gates
 //!
-//! Nothing in this module needs a feature: the SDK introduced the whole AVIONICS
-//! API in 4.0 and the device callbacks in 4.1, and `xplm-sys` emits those always.
+//! Almost nothing in this module needs a feature: the SDK introduced the whole
+//! AVIONICS API in 4.0 and the device callbacks in 4.1, and `xplm-sys` emits those
+//! always. The only exception is one device id - X-Plane's third Airbus MCDU, which
+//! needs `xplm430`.
 
 use std::ffi::CString;
 use std::fmt;
@@ -145,6 +147,10 @@ mod private {
 /// present in the loaded aircraft - that is what
 /// [`Avionics::is_bound`](crate::avionics::Avionics::is_bound) reports, and a
 /// handle for an absent device is still valid for popup manipulation.
+///
+/// X-Plane adds to this list - the third Airbus MCDU arrived in 4.3 - so match the
+/// devices you care about with a `_` arm rather than exhaustively: an exhaustive match is
+/// a plugin that stops compiling the next time the SDK enumerates a device.
 #[repr(i32)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum DeviceId {
@@ -188,6 +194,12 @@ pub enum DeviceId {
     Mcdu1 = xplm_sys::xplm_device_MCDU_1 as _,
     /// Airbus MCDU, copilot side.
     Mcdu2 = xplm_sys::xplm_device_MCDU_2 as _,
+    /// Airbus MCDU 3, the third unit of a three-MCDU panel (requires `xplm430`).
+    ///
+    /// Its id is 24 rather than 20 because X-Plane did not enumerate this device until
+    /// 4.3, which is the gap in an otherwise sequential list.
+    #[cfg(feature = "xplm430")]
+    Mcdu3 = xplm_sys::xplm_device_MCDU_3 as _,
 }
 
 impl DeviceId {
@@ -198,6 +210,11 @@ impl DeviceId {
     /// tell you: the SDK's ids are not contiguous, so the values cannot simply be
     /// iterated. Being listed here says only that X-Plane knows the device - whether the
     /// loaded aircraft uses it is what [`Avionics::is_bound`] reports.
+    ///
+    /// It is the list this build's *features* allow, which is not the same as the list
+    /// the running simulator has: the third Airbus MCDU is in it only on an `xplm430`
+    /// build. Walking the list is therefore shorter on an older feature set, never
+    /// wrong.
     ///
     /// ```no_run
     /// use xplm::avionics::{Avionics, DeviceId};
@@ -235,6 +252,10 @@ impl DeviceId {
         DeviceId::PrimusRmu2,
         DeviceId::Mcdu1,
         DeviceId::Mcdu2,
+        // Declared after `Mcdu2`, so this stays declaration order even though the id
+        // itself is 24 - the numbering and the declaration order have come apart.
+        #[cfg(feature = "xplm430")]
+        DeviceId::Mcdu3,
     ];
 
     fn as_xplm(self) -> xplm_sys::XPLMDeviceID {
@@ -246,7 +267,10 @@ impl DeviceId {
     ///
     /// Callbacks are handed the device as a plain `int`, and the numbering is not
     /// contiguous (X-Plane's `xplm_device_MCDU_3` is 24, not 20), so a value that looks
-    /// in range can still name nothing and cannot become a [`DeviceId`].
+    /// in range can still name nothing and cannot become a [`DeviceId`]. Neither can a
+    /// device newer than this build's features: a 4.3 simulator hands back 24 to a build
+    /// with `xplm430` off, and `None` is the honest answer for a variant that was never
+    /// compiled in.
     fn from_xplm(value: xplm_sys::XPLMDeviceID) -> Option<Self> {
         Self::ALL
             .iter()
