@@ -51,10 +51,11 @@
 //! routines mean anything here. Positions are panel coordinates - X to the right, Y upward,
 //! the origin the device's own.
 //!
-//! The one thing here that is not a frame is a [`Font`](crate::panel::Font): the handle, its
-//! faces, its metrics and its measurements need no surface, so they belong in
-//! [`Plugin::start`](crate::plugin::Plugin::start), where reading a font file off disk does.
-//! Only painting needs the surface a callback is handed.
+//! Two things here are not a frame: a [`Font`](crate::panel::Font) and a
+//! [`TextureAtlas`](crate::panel::TextureAtlas). A font's handle, its faces, its metrics and its
+//! measurements need no surface, and neither does filling an atlas with images or baking it, so
+//! both belong in [`Plugin::start`](crate::plugin::Plugin::start), where reading art off disk
+//! does. Only painting needs the surface a callback is handed.
 //!
 //! # Two types
 //!
@@ -82,25 +83,43 @@
 //!
 //! [`rotate`]: crate::panel::GraphicsTransform::rotate
 //!
+//! # Atlas states
+//!
+//! An atlas is either being filled or baked, and most of its routines say which of the two they
+//! require - and because X-Plane defines **no return value** for a call made on the wrong side
+//! of that line, there is nothing to check at the call. So the two halves are two types:
+//! [`TextureAtlas`](crate::panel::TextureAtlas) takes images,
+//! [`bake`](crate::panel::TextureAtlas::bake) answers
+//! [`TextureAtlasBaked`](crate::panel::TextureAtlasBaked), which takes no more images, and a
+//! draw command accepts nothing else.
+//!
 //! # Call-site and threading
 //!
 //! Everything here is "main thread, in callbacks" except
 //! [`Color::rgba`](crate::panel::Color::rgba), which the header marks thread-safe. Nothing
-//! else is `Send` or `Sync`. For the calls that create or measure - fonts, their faces and
-//! their numbers - "in callbacks" is X-Plane's way of saying the main thread: they answer from
-//! [`Plugin::start`](crate::plugin::Plugin::start) like `Window::new` does, and a handle
-//! carries the same `internal::SameThread` guard the crate's other handles do.
+//! else is `Send` or `Sync`. For the calls that create or measure - fonts and atlases, what they
+//! are made of and what they measure - "in callbacks" is X-Plane's way of saying the main
+//! thread: they answer from [`Plugin::start`](crate::plugin::Plugin::start) like `Window::new`
+//! does, and a handle carries the same `internal::SameThread` guard the crate's other handles
+//! do.
 
 use std::mem;
 use std::os::raw::c_int;
 
+mod atlas;
 mod context;
 mod fonts;
 mod primitives;
+mod texture_source;
 mod transform;
 
+pub use atlas::{
+    grid_cell, AtlasState, Baked, ImageIndex, ImagePlacement, TextureAtlas, TextureAtlasBaked,
+    Unbaked,
+};
 pub use context::{ClipTarget, Drawing, GraphicsContext, Phase, Rotated, Rotation, Unrotated};
 pub use fonts::{CharSet, Font, FontMetrics, Justification, TextDrawParams};
+pub use texture_source::TextureSource;
 pub use transform::{GraphicsTransform, TransformError};
 
 /// Sealing for the marker traits: the state sets are exhaustive, so nothing outside this
@@ -109,8 +128,9 @@ mod private {
     pub trait Sealed {}
 }
 
-/// The failures this module reports: an operation X-Plane could not perform, and a string
-/// this crate could not hand to C.
+/// The failures this module reports: an operation X-Plane could not perform, a string this
+/// crate could not hand to C, art it would not take or did not match the dimensions it came
+/// with, and a size that cannot fit a `c_int`.
 ///
 /// What is deliberately not here is a rejected coordinate or scale factor: that is
 /// [`TransformError`], a bad argument rather than a failed operation, and `Copy` along with
@@ -141,14 +161,40 @@ pub enum Error {
     FaceLoadFailed,
 
     /// A width or count that cannot be expressed as the positive `c_int` X-Plane asks for.
-    /// Only reachable with absurd values, but the alternative is a wrap that hands X-Plane a
-    /// negative one.
+    /// Only reachable with absurd values - the raw-pixel forms check their buffer length first,
+    /// and no buffer that long exists - but the alternative is a wrap that hands X-Plane a
+    /// negative size, which is the bug the argument type exists to prevent.
     #[error("{argument} must fit in a signed 32-bit int, got {value}")]
     TooLarge {
         /// Which argument was too big, named as the method spells it.
         argument: &'static str,
         /// The value that could not be expressed.
         value: u64,
+    },
+
+    /// The `XPLMTextureAtlasAddImage` family answered -1: "the image could not be loaded",
+    /// which is all it says about why. The raw-pixel forms answer the same, and a buffer that
+    /// reached them matched its dimensions, so there is nothing further to carry either.
+    #[error("the atlas would not load that image")]
+    ImageLoadFailed,
+
+    /// A raw-pixel buffer whose length is not the `width * height * 4` X-Plane would read.
+    ///
+    /// The entry points take a pointer and dimensions and no length, so this is checked before
+    /// anything is sent: a short buffer is an out-of-bounds read inside the simulator rather
+    /// than a rejected call, and nothing about it would be logged. All four numbers are in the
+    /// message because that is the difference between a bug report and a mystery.
+    #[error("{provided} bytes of RGBA were given; a {width}x{height} image needs {expected}")]
+    BufferSizeMismatch {
+        /// Bytes the buffer actually holds.
+        provided: usize,
+        /// Bytes X-Plane would have read. `usize::MAX` for dimensions whose product exceeds any
+        /// addressable buffer, which is still the same answer: not the buffer you gave.
+        expected: usize,
+        /// The width the buffer was added at.
+        width: u32,
+        /// The height the buffer was added at.
+        height: u32,
     },
 }
 
@@ -260,7 +306,28 @@ pub struct VertexColor {
     pub color: Color,
 }
 
-// Both vertex types go to X-Plane by pointer, so the layout is an obligation: `repr(C)`
+/// A position in panel coordinates with the point of an image that lands on it, for the two
+/// textured mesh commands.
+///
+/// This is `XPLMTextureVertex_t`; see [`Vertex`] on the layout. The texture coordinates are
+/// always relative to the image being drawn, never to the atlas sheet it happened to be packed
+/// into, which is why one array of these serves both
+/// [`draw_image_mesh`](crate::panel::GraphicsContext::draw_image_mesh) and
+/// [`draw_texture_mesh`](crate::panel::GraphicsContext::draw_texture_mesh).
+#[derive(Debug, Default, Copy, Clone, PartialEq)]
+#[repr(C)]
+pub struct TextureVertex {
+    /// Horizontal position in panel coordinates, pixels.
+    pub x: f32,
+    /// Vertical position in panel coordinates, pixels.
+    pub y: f32,
+    /// Horizontal texture coordinate, 0.0 at the image's left edge to 1.0 at its right.
+    pub s: f32,
+    /// Vertical texture coordinate, 0.0 at the image's bottom edge to 1.0 at its top.
+    pub t: f32,
+}
+
+// All three vertex types go to X-Plane by pointer, so the layout is an obligation: `repr(C)`
 // with the same field types in the same order pins size, alignment and every offset, and
 // asserting all of it turns a future edit into a compile error rather than a wrong pixel.
 static_assert!(mem::size_of::<Vertex>() == mem::size_of::<xplm_sys::XPLMVertex_t>());
@@ -274,6 +341,23 @@ static_assert!(mem::offset_of!(VertexColor, x) == mem::offset_of!(xplm_sys::XPLM
 static_assert!(mem::offset_of!(VertexColor, y) == mem::offset_of!(xplm_sys::XPLMVertexColor_t, y));
 static_assert!(
     mem::offset_of!(VertexColor, color) == mem::offset_of!(xplm_sys::XPLMVertexColor_t, color)
+);
+
+static_assert!(mem::size_of::<TextureVertex>() == mem::size_of::<xplm_sys::XPLMTextureVertex_t>());
+static_assert!(
+    mem::align_of::<TextureVertex>() == mem::align_of::<xplm_sys::XPLMTextureVertex_t>()
+);
+static_assert!(
+    mem::offset_of!(TextureVertex, x) == mem::offset_of!(xplm_sys::XPLMTextureVertex_t, x)
+);
+static_assert!(
+    mem::offset_of!(TextureVertex, y) == mem::offset_of!(xplm_sys::XPLMTextureVertex_t, y)
+);
+static_assert!(
+    mem::offset_of!(TextureVertex, s) == mem::offset_of!(xplm_sys::XPLMTextureVertex_t, s)
+);
+static_assert!(
+    mem::offset_of!(TextureVertex, t) == mem::offset_of!(xplm_sys::XPLMTextureVertex_t, t)
 );
 
 impl Vertex {
@@ -301,6 +385,38 @@ impl VertexColor {
     fn count(vertices: &[VertexColor]) -> c_int {
         vertices.len() as c_int
     }
+}
+
+impl TextureVertex {
+    /// See [`Vertex::as_sys`].
+    fn as_sys(vertices: &[TextureVertex]) -> *const xplm_sys::XPLMTextureVertex_t {
+        vertices.as_ptr().cast()
+    }
+
+    /// See [`Vertex::count`]. Both mesh commands ask for at least three vertices, which the
+    /// callers assert about before this runs.
+    fn count(vertices: &[TextureVertex]) -> c_int {
+        vertices.len() as c_int
+    }
+}
+
+/// How many bytes one pixel of RGBA is, in the layout every raw-pixel entry point assumes:
+/// "All images are stored as RGBA, 4 bytes per pixel", rows ordered top to bottom.
+pub(crate) const BYTES_PER_PIXEL: usize = 4;
+
+/// How many bytes X-Plane reads from a raw-pixel buffer of `width` x `height`, or `None` when
+/// that many bytes cannot exist in one buffer.
+///
+/// The arithmetic is checked because the alternative is the one failure mode this precondition
+/// exists to reject: a `* 4` that wrapped into a plausible expectation would wave a wrong-sized
+/// buffer through. Both atlas adds take raw pixels with no length parameter and proceed from the
+/// dimensions they were given, and so does 4.4's other raw-pixel entry point, so this is the one
+/// place that number is written and no caller of it can disagree about what is demanded.
+pub(crate) fn rgba_buffer_len(width: u32, height: u32) -> Option<usize> {
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(BYTES_PER_PIXEL as u64)?;
+    usize::try_from(bytes).ok()
 }
 
 #[cfg(test)]

@@ -43,6 +43,37 @@
   The module's `Error` arrives with the four variants this half can report: `Failed { call }`
   for a creator that answered a null handle, `InvalidString` wherever a string crosses,
   `FaceLoadFailed`, and `TooLarge` for a wrap box that will not fit a `c_int`.
+* Added `xplm::panel::TextureAtlas`, with `Unbaked`, `Baked`, `TextureAtlasBaked`,
+  `AtlasState`, `ImageIndex`, `grid_cell`, `ImagePlacement`, `TextureVertex`, `TextureSource`
+  and two more `Error` variants (requires `xplm440`): images packed into one GPU texture, and
+  five ways to draw one of them. An atlas is either being filled or baked; X-Plane states which
+  half each routine belongs to, and defines **no return value** for a call made on the wrong
+  side of that line, so there is nothing to inspect at the call and the two halves are two types
+  instead: `TextureAtlas` takes images, `bake` consumes it and answers `TextureAtlasBaked`, and
+  a draw command accepts nothing else. The four adds are the file form, the file-set form and
+  the two raw-pixel forms, and each answers the `ImageIndex` X-Plane assigned - its documented
+  `-1` becomes `Err(ImageLoadFailed)`, so the negative half of the `c_int` stops existing here.
+  Dimensions and cell counts go the other way and are `NonZeroU32`, refused with `TooLarge`
+  rather than wrapped when they will not fit a positive `c_int`, and an added image's size comes
+  back as `Option<Size<NonZeroU32>>`: X-Plane answers nothing defined for an index it never
+  handed out, so `Option` carries that and the nonzero type carries the rest - legal before the
+  bake as well as after it, because "packing an atlas never resizes your images". `grid_cell` is
+  the header's `index + y * inCellsX + x` written once, with the arithmetic saturating rather
+  than wrapping into a plausible low index. The raw-pixel adds own a precondition of their own:
+  the entry points take a pointer and dimensions and no length, so `rgba.len()` is checked
+  against `width * height * 4` before X-Plane is given anything and a mismatch answers
+  `Err(BufferSizeMismatch)` naming the dimensions and both byte counts - a short buffer is an
+  out-of-bounds read inside the simulator rather than a rejected call, and it is the one
+  precondition here that could not be reported afterwards. The five draws - native size, filled,
+  9-slice, scaled about a pivot inside the image, and onto a triangle-strip mesh - are methods on
+  the surface and take the atlas in an `Rc`, because keeping a handle X-Plane cannot hold for you
+  is the plugin's job; the tint is multiplied, so `Color::WHITE` is no tinting, and a mesh's
+  texture coordinates are per image and never per sheet, which is what lets one `TextureVertex`
+  array serve the atlas and the simulator's own textures alike. `TextureSource` is that second
+  half: the weather radar displays, with no handle to create, nothing to load and nothing to keep
+  alive, drawn into a rectangle or onto the same mesh - and silently skipped on an aircraft that
+  has no such hardware, which is a reason to draw a placeholder underneath rather than an error
+  to handle.
 * Split avionics' draw hooks by content type, so a panel-graphics device can never be handed
   an OpenGL callback (breaking, on the unreleased 4.4 surface). `ScreenDraw` and
   `BuiltinDraw` are now documented as what they always were - the OpenGL-content hooks - and

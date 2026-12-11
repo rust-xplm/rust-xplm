@@ -45,8 +45,9 @@
 //! below are process-wide, so every stub-touching test holds `serialized()`.
 
 use super::*;
-use crate::geometry::{Point, Rect};
+use crate::geometry::{Point, Rect, Size};
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::num::NonZeroU32;
 use std::os::raw::c_int;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
@@ -113,6 +114,7 @@ fn reset() {
     *record(&LAST_PRIMITIVE) = None;
     *record(&LAST_ARGS) = None;
     *record(&FONTS) = FontStubs::empty();
+    *record(&ATLASES) = AtlasStubs::empty();
 }
 
 /// Records that a symbol was called, by name.
@@ -843,6 +845,480 @@ pub unsafe extern "C" fn XPLMFontDrawStringRotated(
     }
 }
 
+// ---- The atlas and texture-source families ------------------------------
+
+/// What the atlas stubs answer, and what they saw. One struct so that `reset` clears every
+/// scripted value and no test can leave an answer behind for the next one.
+#[derive(Default)]
+struct AtlasStubs {
+    /// Answer `XPLMCreateTextureAtlas` with a null handle instead of an atlas.
+    creates_null: bool,
+    /// Answers for successive `add_*` calls, front to back; the next index in sequence once
+    /// they run out.
+    add_answers: Vec<i32>,
+    /// The index the next unscripted `add_*` answers with, so a test that scripts nothing still
+    /// sees X-Plane's counting rather than a constant.
+    issued: i32,
+    /// The handle of each created and each destroyed atlas, in call order.
+    created: Vec<usize>,
+    destroyed: Vec<usize>,
+    /// The handle of each `XPLMTextureAtlasBake` call, in call order.
+    baked: Vec<usize>,
+    /// Each `add_*` call, in call order.
+    added: Vec<SeenAdd>,
+    /// What the two image-size getters answer.
+    size: (i32, i32),
+    /// The `(atlas, index)` of every size getter call, so "both getters, in either state" is a
+    /// fact from the log rather than a claim.
+    asked_size: Vec<(usize, i32)>,
+    /// Every image draw - atlas or texture source - in call order.
+    drawn: Vec<SeenImage>,
+}
+
+impl AtlasStubs {
+    const fn empty() -> Self {
+        AtlasStubs {
+            creates_null: false,
+            add_answers: Vec::new(),
+            issued: 0,
+            created: Vec::new(),
+            destroyed: Vec::new(),
+            baked: Vec::new(),
+            added: Vec::new(),
+            size: (0, 0),
+            asked_size: Vec::new(),
+            drawn: Vec::new(),
+        }
+    }
+}
+
+/// One `add_*` call as the stub received it, with only the payload that entry point has: four
+/// forms, four shapes, so which form was called is visible in the type rather than in which
+/// `Option`s happen to be `Some`.
+#[derive(Debug, Clone, PartialEq)]
+struct SeenAdd {
+    name: &'static str,
+    atlas: usize,
+    payload: AddPayload,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum AddPayload {
+    File {
+        path: String,
+    },
+    FileSet {
+        path: String,
+        cells: (i32, i32),
+    },
+    /// Raw pixels: the dimensions X-Plane was given, the pointer as a number, and the four bytes
+    /// it points at. The buffer's length is gone at `as_ptr()` - the gap the wrapper checks
+    /// before making the call at all.
+    Pixels {
+        dimensions: (i32, i32),
+        pixels: usize,
+        first: [u8; 4],
+    },
+    PixelsSet {
+        dimensions: (i32, i32),
+        cells: (i32, i32),
+        pixels: usize,
+        first: [u8; 4],
+    },
+}
+
+/// One image draw as the stub received it: which atlas or which texture source, which image in
+/// it, the tint, the panel arguments in the order the entry point takes them, and the mesh for
+/// the two commands that have one.
+#[derive(Debug, Clone, PartialEq)]
+struct SeenImage {
+    name: &'static str,
+    /// The atlas handle, or the texture source's own number for the two source draws.
+    subject: usize,
+    index: Option<i32>,
+    tint: u32,
+    scalars: Vec<f64>,
+    mesh: Option<Vec<(f32, f32, f32, f32)>>,
+}
+
+static ATLASES: Mutex<AtlasStubs> = Mutex::new(AtlasStubs::empty());
+/// Handles the create stub hands out. Any distinct non-null value would do; a counter is what
+/// makes "the handle a later call passed is the one this atlas was given" checkable.
+static NEXT_ATLAS_HANDLE: AtomicUsize = AtomicUsize::new(0x8000);
+
+fn atlases() -> MutexGuard<'static, AtlasStubs> {
+    record(&ATLASES)
+}
+
+fn added() -> Vec<SeenAdd> {
+    atlases().added.clone()
+}
+
+fn last_add() -> SeenAdd {
+    atlases()
+        .added
+        .last()
+        .cloned()
+        .expect("an add reached the stubs")
+}
+
+fn images() -> Vec<SeenImage> {
+    atlases().drawn.clone()
+}
+
+fn last_image() -> SeenImage {
+    atlases()
+        .drawn
+        .last()
+        .cloned()
+        .expect("an image draw reached the stubs")
+}
+
+/// Copies a path out of the arguments.
+///
+/// # Safety
+///
+/// `path` must be a valid pointer to a NUL-terminated string.
+unsafe fn copied_path(path: *const c_char) -> String {
+    unsafe { CStr::from_ptr(path) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The first pixel of a raw-pixel buffer: enough to show that the pointer X-Plane received is the
+/// one the plugin handed over.
+///
+/// # Safety
+///
+/// `pixels` must point at at least four bytes.
+unsafe fn copied_pixel(pixels: *const u8) -> [u8; 4] {
+    let mut first = [0; 4];
+    first.copy_from_slice(unsafe { std::slice::from_raw_parts(pixels, 4) });
+    first
+}
+
+/// Copies a textured mesh out of the arguments, as the four floats each vertex carries.
+///
+/// # Safety
+///
+/// `mesh` must be `count` vertices long.
+unsafe fn copied_mesh(
+    mesh: *const xplm_sys::XPLMTextureVertex_t,
+    count: c_int,
+) -> Vec<(f32, f32, f32, f32)> {
+    if count <= 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(mesh, count as usize) }
+        .iter()
+        .map(|vertex| (vertex.x, vertex.y, vertex.s, vertex.t))
+        .collect()
+}
+
+/// Records an `add_*` call and answers it the way X-Plane would: the next scripted index, or the
+/// next index in sequence.
+fn saw_add(name: &'static str, atlas: usize, payload: AddPayload) -> c_int {
+    saw(name);
+    let mut stubs = atlases();
+    stubs.added.push(SeenAdd {
+        name,
+        atlas,
+        payload,
+    });
+    if stubs.add_answers.is_empty() {
+        let index = stubs.issued;
+        stubs.issued += 1;
+        index
+    } else {
+        stubs.add_answers.remove(0)
+    }
+}
+
+/// Records one image draw.
+fn saw_image(
+    name: &'static str,
+    subject: usize,
+    index: Option<i32>,
+    tint: u32,
+    scalars: Vec<f64>,
+    mesh: Option<Vec<(f32, f32, f32, f32)>>,
+) {
+    saw(name);
+    atlases().drawn.push(SeenImage {
+        name,
+        subject,
+        index,
+        tint,
+        scalars,
+        mesh,
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMCreateTextureAtlas() -> *mut c_void {
+    saw("XPLMCreateTextureAtlas");
+    let mut stubs = atlases();
+    if stubs.creates_null {
+        return std::ptr::null_mut();
+    }
+    let handle = NEXT_ATLAS_HANDLE.fetch_add(1, Ordering::Relaxed);
+    stubs.created.push(handle);
+    handle as *mut c_void
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMDestroyTextureAtlas(texture_atlas: *mut c_void) {
+    saw("XPLMDestroyTextureAtlas");
+    atlases().destroyed.push(texture_atlas as usize);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureAtlasAddImageFile(
+    texture_atlas: *mut c_void,
+    image_file_path: *const c_char,
+) -> c_int {
+    let path = unsafe { copied_path(image_file_path) };
+    saw_add(
+        "XPLMTextureAtlasAddImageFile",
+        texture_atlas as usize,
+        AddPayload::File { path },
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureAtlasAddImageFileSet(
+    texture_atlas: *mut c_void,
+    image_file_path: *const c_char,
+    cells_x: c_int,
+    cells_y: c_int,
+) -> c_int {
+    let path = unsafe { copied_path(image_file_path) };
+    saw_add(
+        "XPLMTextureAtlasAddImageFileSet",
+        texture_atlas as usize,
+        AddPayload::FileSet {
+            path,
+            cells: (cells_x, cells_y),
+        },
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureAtlasAddImage(
+    texture_atlas: *mut c_void,
+    image: *const u8,
+    width: c_int,
+    height: c_int,
+) -> c_int {
+    let first = unsafe { copied_pixel(image) };
+    saw_add(
+        "XPLMTextureAtlasAddImage",
+        texture_atlas as usize,
+        AddPayload::Pixels {
+            dimensions: (width, height),
+            pixels: image as usize,
+            first,
+        },
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureAtlasAddImageSet(
+    texture_atlas: *mut c_void,
+    image: *const u8,
+    width: c_int,
+    height: c_int,
+    cells_x: c_int,
+    cells_y: c_int,
+) -> c_int {
+    let first = unsafe { copied_pixel(image) };
+    saw_add(
+        "XPLMTextureAtlasAddImageSet",
+        texture_atlas as usize,
+        AddPayload::PixelsSet {
+            dimensions: (width, height),
+            cells: (cells_x, cells_y),
+            pixels: image as usize,
+            first,
+        },
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureAtlasBake(texture_atlas: *mut c_void) {
+    saw("XPLMTextureAtlasBake");
+    atlases().baked.push(texture_atlas as usize);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureAtlasGetImageWidth(
+    texture_atlas: *mut c_void,
+    image_index: c_int,
+) -> c_int {
+    saw("XPLMTextureAtlasGetImageWidth");
+    atlases()
+        .asked_size
+        .push((texture_atlas as usize, image_index));
+    atlases().size.0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureAtlasGetImageHeight(
+    texture_atlas: *mut c_void,
+    image_index: c_int,
+) -> c_int {
+    saw("XPLMTextureAtlasGetImageHeight");
+    atlases()
+        .asked_size
+        .push((texture_atlas as usize, image_index));
+    atlases().size.1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureAtlasDrawAt(
+    texture_atlas: *mut c_void,
+    image_index: c_int,
+    tint_color: u32,
+    x: f32,
+    y: f32,
+) {
+    saw_image(
+        "XPLMTextureAtlasDrawAt",
+        texture_atlas as usize,
+        Some(image_index),
+        tint_color,
+        vec![x as f64, y as f64],
+        None,
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureAtlasDrawIn(
+    texture_atlas: *mut c_void,
+    image_index: c_int,
+    tint_color: u32,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) {
+    saw_image(
+        "XPLMTextureAtlasDrawIn",
+        texture_atlas as usize,
+        Some(image_index),
+        tint_color,
+        vec![left as f64, top as f64, right as f64, bottom as f64],
+        None,
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureAtlasDrawStretched(
+    texture_atlas: *mut c_void,
+    image_index: c_int,
+    tint_color: u32,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) {
+    saw_image(
+        "XPLMTextureAtlasDrawStretched",
+        texture_atlas as usize,
+        Some(image_index),
+        tint_color,
+        vec![left as f64, top as f64, right as f64, bottom as f64],
+        None,
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureAtlasDrawScaled(
+    texture_atlas: *mut c_void,
+    image_index: c_int,
+    tint_color: u32,
+    x_panel: f32,
+    y_panel: f32,
+    x_atlas: f32,
+    y_atlas: f32,
+    x_scale: f32,
+    y_scale: f32,
+    rotate_cw: f32,
+) {
+    saw_image(
+        "XPLMTextureAtlasDrawScaled",
+        texture_atlas as usize,
+        Some(image_index),
+        tint_color,
+        vec![
+            x_panel as f64,
+            y_panel as f64,
+            x_atlas as f64,
+            y_atlas as f64,
+            x_scale as f64,
+            y_scale as f64,
+            rotate_cw as f64,
+        ],
+        None,
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureAtlasDrawMesh(
+    texture_atlas: *mut c_void,
+    image_index: c_int,
+    tint_color: u32,
+    vertices: *const xplm_sys::XPLMTextureVertex_t,
+    count: c_int,
+) {
+    let mesh = unsafe { copied_mesh(vertices, count) };
+    saw_image(
+        "XPLMTextureAtlasDrawMesh",
+        texture_atlas as usize,
+        Some(image_index),
+        tint_color,
+        vec![count as f64],
+        Some(mesh),
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureSourceDrawIn(
+    tex: c_int,
+    tint: u32,
+    left: c_int,
+    top: c_int,
+    right: c_int,
+    bottom: c_int,
+) {
+    saw_image(
+        "XPLMTextureSourceDrawIn",
+        tex as usize,
+        None,
+        tint,
+        vec![left as f64, top as f64, right as f64, bottom as f64],
+        None,
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMTextureSourceDrawMesh(
+    tex: c_int,
+    tint: u32,
+    mesh: *const xplm_sys::XPLMTextureVertex_t,
+    count: c_int,
+) {
+    let vertices = unsafe { copied_mesh(mesh, count) };
+    saw_image(
+        "XPLMTextureSourceDrawMesh",
+        tex as usize,
+        None,
+        tint,
+        vec![count as f64],
+        Some(vertices),
+    );
+}
+
 // ---- Fixtures ---------------------------------------------------------
 
 /// A root surface: what one callback's worth of painting starts from.
@@ -855,6 +1331,28 @@ const QUAD: [Vertex; 4] = [
     Vertex { x: 10.0, y: 0.0 },
     Vertex { x: 10.0, y: 10.0 },
     Vertex { x: 0.0, y: 10.0 },
+];
+
+/// Three textured vertices: the smallest mesh either texture command accepts.
+const TRIANGLE: [TextureVertex; 3] = [
+    TextureVertex {
+        x: 0.0,
+        y: 0.0,
+        s: 0.0,
+        t: 0.0,
+    },
+    TextureVertex {
+        x: 1.0,
+        y: 0.0,
+        s: 1.0,
+        t: 0.0,
+    },
+    TextureVertex {
+        x: 0.5,
+        y: 1.0,
+        s: 0.5,
+        t: 1.0,
+    },
 ];
 
 /// Two vertices: enough for the line families, which have no minimum.
@@ -897,6 +1395,40 @@ fn gradient_quad() -> [VertexColor; 4] {
             color: Color::WHITE,
         },
     ]
+}
+
+/// An unbaked atlas, with a handle the stub handed out.
+fn stub_atlas() -> TextureAtlas<Unbaked> {
+    TextureAtlas::new().expect("the stub hands out a handle")
+}
+
+/// The handle the atlas created most recently was given.
+fn atlas_handle() -> usize {
+    atlases()
+        .created
+        .last()
+        .copied()
+        .expect("an atlas was created")
+}
+
+/// A baked atlas in the shape the draw commands want, with the handle behind it.
+fn baked_atlas() -> (Rc<TextureAtlasBaked>, usize) {
+    let atlas = stub_atlas();
+    let handle = atlas_handle();
+    (Rc::new(atlas.bake()), handle)
+}
+
+/// A raw-pixel buffer exactly as long as `width * height * 4`, with a first pixel that can be
+/// recognized at the other end of a pointer.
+fn rgba_sheet(width: u32, height: u32) -> Vec<u8> {
+    let mut rgba = vec![7u8; width as usize * height as usize * BYTES_PER_PIXEL];
+    rgba[..4].copy_from_slice(&[10, 20, 30, 255]);
+    rgba
+}
+
+/// A non-zero dimension or cell count, which is what every one of those arguments is.
+fn nz(value: u32) -> NonZeroU32 {
+    NonZeroU32::new(value).expect("a non-zero size")
 }
 
 // ---- Tests -----------------------------------------------------------
@@ -964,6 +1496,7 @@ fn rgba_bytes_are_the_packed_word_in_memory_order() {
 fn the_vertex_types_are_the_sdk_structs() {
     assert_eq!(std::mem::size_of::<Vertex>(), 8);
     assert_eq!(std::mem::size_of::<VertexColor>(), 12);
+    assert_eq!(std::mem::size_of::<TextureVertex>(), 16);
     assert_eq!(
         std::mem::size_of::<Vertex>(),
         std::mem::size_of::<xplm_sys::XPLMVertex_t>()
@@ -971,6 +1504,10 @@ fn the_vertex_types_are_the_sdk_structs() {
     assert_eq!(
         std::mem::size_of::<VertexColor>(),
         std::mem::size_of::<xplm_sys::XPLMVertexColor_t>()
+    );
+    assert_eq!(
+        std::mem::size_of::<TextureVertex>(),
+        std::mem::size_of::<xplm_sys::XPLMTextureVertex_t>()
     );
     // Every marker instantiation is the same size, so later code can restate a phase.
     assert_eq!(
@@ -2175,5 +2712,801 @@ fn a_font_released_on_another_thread_panics_before_the_sdk_call() {
     assert!(
         fonts().destroyed.is_empty(),
         "the guard must fire before `XPLMDestroyFont`, not after it"
+    );
+}
+
+// ---- Atlases and texture sources ---------------------------------------
+
+#[test]
+fn an_atlas_is_released_once_with_the_handle_xplane_answered() {
+    let _guard = serialized();
+    reset();
+
+    let atlas = stub_atlas();
+    let handle = atlas_handle();
+    drop(atlas);
+
+    assert_eq!(atlases().destroyed, vec![handle]);
+    assert_eq!(
+        calls(),
+        vec!["XPLMCreateTextureAtlas", "XPLMDestroyTextureAtlas"]
+    );
+}
+
+#[test]
+fn a_null_atlas_handle_is_a_failed_creation_with_nothing_to_release() {
+    let _guard = serialized();
+    reset();
+    atlases().creates_null = true;
+
+    let error = TextureAtlas::new().expect_err("a null handle is the creation having failed");
+
+    assert!(
+        matches!(
+            error,
+            Error::Failed {
+                call: "XPLMCreateTextureAtlas"
+            }
+        ),
+        "the message names the operation, since the header gives no reason: {error}"
+    );
+    assert!(atlases().created.is_empty());
+    assert!(
+        atlases().destroyed.is_empty(),
+        "nothing was created, so there is nothing to release and no null to hand X-Plane later"
+    );
+}
+
+#[test]
+fn baking_happens_once_and_the_atlas_is_released_once_afterwards() {
+    let _guard = serialized();
+    reset();
+
+    let atlas = stub_atlas();
+    let handle = atlas_handle();
+    let baked = atlas.bake();
+
+    assert_eq!(
+        atlases().baked,
+        vec![handle],
+        "the bake is done to the same handle the unbaked atlas held"
+    );
+    assert!(
+        atlases().destroyed.is_empty(),
+        "the unbaked value was consumed rather than dropped, so the handle is still live"
+    );
+
+    drop(baked);
+    assert_eq!(
+        atlases().destroyed,
+        vec![handle],
+        "exactly one release: forgetting the unbaked value is what keeps it from being two"
+    );
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMCreateTextureAtlas",
+            "XPLMTextureAtlasBake",
+            "XPLMDestroyTextureAtlas",
+        ]
+    );
+}
+
+#[test]
+fn each_add_reaches_the_entry_point_xplane_offers() {
+    let _guard = serialized();
+    reset();
+
+    let mut atlas = stub_atlas();
+    let handle = atlas_handle();
+    let sheet = rgba_sheet(8, 4);
+
+    assert_eq!(atlas.add_image_file("icon.png").expect("a good add"), 0);
+    assert_eq!(
+        atlas
+            .add_image_file_set("knobs.png", nz(2), nz(3))
+            .expect("a good add"),
+        1
+    );
+    assert_eq!(
+        atlas.add_image(&sheet, nz(8), nz(4)).expect("a good add"),
+        2
+    );
+    assert_eq!(
+        atlas
+            .add_image_set(&sheet, nz(8), nz(4), nz(2), nz(2))
+            .expect("a good add"),
+        3,
+        "the first cell of the set: the rest are addressed with `grid_cell`"
+    );
+
+    assert_eq!(
+        added(),
+        vec![
+            SeenAdd {
+                name: "XPLMTextureAtlasAddImageFile",
+                atlas: handle,
+                payload: AddPayload::File {
+                    path: "icon.png".into()
+                },
+            },
+            SeenAdd {
+                name: "XPLMTextureAtlasAddImageFileSet",
+                atlas: handle,
+                payload: AddPayload::FileSet {
+                    path: "knobs.png".into(),
+                    cells: (2, 3),
+                },
+            },
+            SeenAdd {
+                name: "XPLMTextureAtlasAddImage",
+                atlas: handle,
+                payload: AddPayload::Pixels {
+                    dimensions: (8, 4),
+                    pixels: sheet.as_ptr() as usize,
+                    first: [10, 20, 30, 255],
+                },
+            },
+            SeenAdd {
+                name: "XPLMTextureAtlasAddImageSet",
+                atlas: handle,
+                payload: AddPayload::PixelsSet {
+                    dimensions: (8, 4),
+                    cells: (2, 2),
+                    pixels: sheet.as_ptr() as usize,
+                    first: [10, 20, 30, 255],
+                },
+            },
+        ],
+        "four entry points, each with the arguments it takes and not the ones it does not"
+    );
+}
+
+#[test]
+fn the_index_an_add_answered_is_the_index_a_draw_uses() {
+    let _guard = serialized();
+    reset();
+    atlases().add_answers = vec![7, 11];
+
+    let mut atlas = stub_atlas();
+    let icon = atlas
+        .add_image_file("icon.png")
+        .expect("the stub answered 7");
+    let knobs = atlas
+        .add_image_file("knobs.png")
+        .expect("the stub answered 11");
+    let atlas = Rc::new(atlas.bake());
+    let handle = atlas_handle();
+
+    let mut surface = root();
+    surface.draw_image(&atlas, icon, Color::WHITE, Point::from_xy(1.0, 2.0));
+    surface.draw_image_in(
+        &atlas,
+        knobs,
+        Color::WHITE,
+        Rect::from_left_top_right_bottom(1.0, 2.0, 3.0, 4.0),
+    );
+
+    let drawn = images();
+    assert_eq!(
+        drawn.iter().map(|seen| seen.index).collect::<Vec<_>>(),
+        vec![Some(7), Some(11)],
+        "one index space: what an add answered is what a draw is handed, with no renumbering"
+    );
+    assert!(
+        drawn.iter().all(|seen| seen.subject == handle),
+        "both draws are made with this atlas: {drawn:?}"
+    );
+}
+
+#[test]
+fn a_refused_image_is_a_failure_and_not_an_index() {
+    let _guard = serialized();
+    reset();
+    atlases().add_answers = vec![-1];
+
+    let mut atlas = stub_atlas();
+    let error = atlas
+        .add_image_file("missing.png")
+        .expect_err("X-Plane said -1");
+
+    assert!(
+        matches!(error, Error::ImageLoadFailed),
+        "the documented -1 becomes the one failure the header describes: {error}"
+    );
+    assert_eq!(
+        calls(),
+        vec!["XPLMCreateTextureAtlas", "XPLMTextureAtlasAddImageFile"],
+        "the call was made; only its answer was a refusal"
+    );
+}
+
+#[test]
+fn an_image_path_with_an_interior_nul_never_reaches_xplane() {
+    let _guard = serialized();
+    reset();
+
+    let mut atlas = stub_atlas();
+    for attempt in [
+        atlas.add_image_file("bad\0path.png"),
+        atlas.add_image_file_set("bad\0path.png", nz(2), nz(2)),
+    ] {
+        assert!(
+            matches!(attempt, Err(Error::InvalidString(_))),
+            "an unencodable path is not the same bug as a declined file: {attempt:?}"
+        );
+    }
+
+    assert!(atlases().added.is_empty());
+    assert_eq!(
+        calls(),
+        vec!["XPLMCreateTextureAtlas"],
+        "no add symbol was reached, so nothing was half-added to the atlas"
+    );
+}
+
+#[test]
+fn a_cell_count_above_a_signed_int_is_refused_rather_than_wrapped() {
+    let _guard = serialized();
+    reset();
+
+    let mut atlas = stub_atlas();
+    let error = atlas
+        .add_image_file_set("sheet.png", nz(u32::MAX), nz(2))
+        .expect_err("a cell count above `i32::MAX` cannot cross");
+    assert_eq!(
+        error.to_string(),
+        "cells_x must fit in a signed 32-bit int, got 4294967295"
+    );
+
+    let error = atlas
+        .add_image_set(&rgba_sheet(8, 4), nz(8), nz(4), nz(2), nz(u32::MAX))
+        .expect_err("the same rule on the other form");
+    match error {
+        Error::TooLarge { argument, value } => {
+            assert_eq!(argument, "cells_y");
+            assert_eq!(value, u64::from(u32::MAX));
+        }
+        other => panic!("expected TooLarge naming cells_y, got {other}"),
+    }
+
+    assert!(atlases().added.is_empty());
+    assert_eq!(
+        calls(),
+        vec!["XPLMCreateTextureAtlas"],
+        "no negative size or cell count ever reached `xplm-sys`"
+    );
+}
+
+#[test]
+fn image_size_answers_the_same_before_and_after_baking() {
+    let _guard = serialized();
+    reset();
+    atlases().size = (64, 32);
+
+    let mut atlas = stub_atlas();
+    let handle = atlas_handle();
+    let index = atlas
+        .add_image_file("art.png")
+        .expect("the stub counted it");
+
+    let before = atlas.image_size(index).expect("64x32 is a size");
+    let baked = atlas.bake();
+    let after = baked
+        .image_size(index)
+        .expect("packing does not resize the image");
+
+    assert_eq!((before.width(), before.height()), (nz(64), nz(32)));
+    assert_eq!(
+        (after.width(), after.height()),
+        (nz(64), nz(32)),
+        "the same answer in either state, which is why the command is on the generic block"
+    );
+    assert_eq!(
+        atlases().asked_size,
+        vec![(handle, 0); 4],
+        "both getters, on both sides of the bake, about the same image"
+    );
+}
+
+#[test]
+fn a_size_that_is_not_a_pixel_count_is_no_such_image() {
+    let _guard = serialized();
+    reset();
+
+    let atlas = stub_atlas();
+    for answer in [(0, 32), (64, 0), (-1, -1), (0, 0)] {
+        atlases().size = answer;
+        assert_eq!(
+            atlas
+                .image_size(0)
+                .map(|size| (size.width().get(), size.height().get())),
+            None,
+            "a {answer:?} answer is not an image any of these signatures could have added"
+        );
+    }
+
+    assert_eq!(
+        atlases().asked_size.len(),
+        5,
+        "a zero or negative width settles the question before the height is asked: 1 + 2 + 1 + 1"
+    );
+
+    atlas.image_size(ImageIndex::MAX);
+    assert_eq!(
+        atlases().asked_size.len(),
+        5,
+        "an index X-Plane could never have handed out is refused here rather than asked about"
+    );
+}
+
+#[test]
+fn grid_cell_addresses_a_sheet_the_way_the_header_numbers_it() {
+    // The header's `index + y * inCellsX + x`, checked against a hand-written table of the whole
+    // 4x3 grid rather than against the same arithmetic.
+    let cells_x = nz(4);
+    let table = [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11]];
+    for (row, want) in table.iter().enumerate() {
+        for (col, want) in want.iter().enumerate() {
+            assert_eq!(
+                grid_cell(0, cells_x, col as u32, row as u32),
+                *want as ImageIndex,
+                "column {col} of row {row}"
+            );
+        }
+    }
+
+    // A single-cell grid is the identity, and a set that did not start at zero is offset by the
+    // index its add answered.
+    assert_eq!(grid_cell(9, nz(1), 0, 3), 12);
+    assert_eq!(grid_cell(20, nz(4), 3, 2), 31);
+}
+
+#[test]
+fn grid_cell_does_not_wrap_past_the_end_of_a_sheet() {
+    // A row or column off the end of the sheet is out of range whatever number it produces, but
+    // wrapping into a plausible low index would draw somebody else's image instead of nothing.
+    assert_eq!(grid_cell(0, nz(2), 0, u32::MAX), ImageIndex::MAX);
+    assert_eq!(grid_cell(ImageIndex::MAX, nz(1), 0, 1), ImageIndex::MAX);
+}
+
+#[test]
+fn a_buffer_that_is_not_the_image_it_claims_is_refused() {
+    let _guard = serialized();
+    reset();
+
+    let mut atlas = stub_atlas();
+    let expected = 8 * 4 * BYTES_PER_PIXEL;
+    let buffers: [Vec<u8>; 4] = [
+        vec![0; expected - 1],
+        vec![0; expected + 1],
+        Vec::new(),
+        vec![0; expected * 2],
+    ];
+
+    for buffer in &buffers {
+        for attempt in [
+            atlas.add_image(buffer, nz(8), nz(4)),
+            atlas.add_image_set(buffer, nz(8), nz(4), nz(2), nz(2)),
+        ] {
+            match attempt {
+                Err(Error::BufferSizeMismatch {
+                    provided,
+                    expected: want,
+                    width,
+                    height,
+                }) => {
+                    assert_eq!(provided, buffer.len());
+                    assert_eq!(want, expected);
+                    assert_eq!((width, height), (8, 4));
+                }
+                other => panic!(
+                    "a {}-byte buffer against an 8x4 image is a mismatch, got {other:?}",
+                    buffer.len()
+                ),
+            }
+        }
+    }
+
+    assert!(atlases().added.is_empty());
+    assert_eq!(
+        calls(),
+        vec!["XPLMCreateTextureAtlas"],
+        "the check runs ahead of the FFI call, so X-Plane never gets a pointer to read past"
+    );
+}
+
+#[test]
+fn a_buffer_mismatch_names_both_numbers_and_the_image() {
+    let _guard = serialized();
+    reset();
+
+    let mut atlas = stub_atlas();
+    let short = vec![0u8; 4800];
+    let error = atlas
+        .add_image(&short, nz(64), nz(50))
+        .expect_err("4800 bytes is not a 64x50 image");
+
+    assert_eq!(
+        error.to_string(),
+        "4800 bytes of RGBA were given; a 64x50 image needs 12800",
+        "four numbers is a bug report; 'invalid buffer' is a mystery"
+    );
+    assert_eq!(calls(), vec!["XPLMCreateTextureAtlas"]);
+}
+
+#[test]
+fn the_set_form_wants_a_sheet_sized_buffer_not_a_cell_sized_one() {
+    let _guard = serialized();
+    reset();
+
+    let mut atlas = stub_atlas();
+    let sheet = rgba_sheet(32, 16);
+    assert!(atlas
+        .add_image_set(&sheet, nz(32), nz(16), nz(2), nz(2))
+        .is_ok());
+    assert_eq!(
+        last_add().payload,
+        AddPayload::PixelsSet {
+            dimensions: (32, 16),
+            cells: (2, 2),
+            pixels: sheet.as_ptr() as usize,
+            first: [10, 20, 30, 255],
+        },
+        "the whole sheet's dimensions cross, and the cell counts are the SDK's to subdivide"
+    );
+
+    let per_cell = vec![0u8; 32 * 16 * BYTES_PER_PIXEL * 2 * 2];
+    let error = atlas
+        .add_image_set(&per_cell, nz(32), nz(16), nz(2), nz(2))
+        .expect_err("a buffer sized per cell is four sheets, not one");
+    assert!(
+        matches!(error,
+            Error::BufferSizeMismatch { provided, expected, .. }
+                if provided == per_cell.len() && expected == 32 * 16 * BYTES_PER_PIXEL),
+        "{error}"
+    );
+    assert_eq!(
+        atlases().added.len(),
+        1,
+        "only the sheet-sized buffer reached X-Plane"
+    );
+}
+
+#[test]
+fn rgba_buffer_len_refuses_a_product_no_buffer_can_hold() {
+    assert_eq!(rgba_buffer_len(64, 50), Some(64 * 50 * BYTES_PER_PIXEL));
+    assert_eq!(rgba_buffer_len(1, 1), Some(BYTES_PER_PIXEL));
+    // Two dimensions whose byte count does not fit any integer this side can compare against:
+    // reported as a mismatch, where an unchecked `* 4` would wrap into something acceptable.
+    assert_eq!(rgba_buffer_len(u32::MAX, u32::MAX), None);
+    if cfg!(target_pointer_width = "64") {
+        // And the largest dimensions X-Plane can be told about at all still multiply exactly,
+        // which is what makes the ceiling in `check_rgba_len` unreachable in practice.
+        assert_eq!(
+            rgba_buffer_len(i32::MAX as u32, 4),
+            Some(i32::MAX as usize * 4 * BYTES_PER_PIXEL)
+        );
+    }
+}
+
+#[test]
+fn each_image_draw_reaches_the_entry_point_xplane_offers() {
+    let _guard = serialized();
+    reset();
+
+    let (atlas, handle) = baked_atlas();
+    let mut surface = root();
+    let rect = Rect::from_left_top_right_bottom(10.0, 90.0, 210.0, 30.0);
+    let tint = Color::rgba(1.0, 0.75, 0.0, 1.0);
+
+    surface.draw_image(&atlas, 3, tint, Point::from_xy(12.0, 200.0));
+    surface.draw_image_in(&atlas, 4, tint, rect);
+    surface.draw_image_stretched(&atlas, 5, tint, rect);
+    surface.draw_image_scaled(
+        &atlas,
+        6,
+        tint,
+        ImagePlacement {
+            at_panel: Point::from_xy(120.0, 120.0),
+            pivot_in_image: Point::from_xy(16.0, 4.0),
+            scale: Size::from_wh(2.0, 0.5),
+            rotate_cw_deg: 45.0,
+        },
+    );
+    surface.draw_image_mesh(&atlas, 7, tint, &TRIANGLE);
+
+    let drawn = images();
+    assert_eq!(
+        drawn.iter().map(|seen| seen.name).collect::<Vec<_>>(),
+        vec![
+            "XPLMTextureAtlasDrawAt",
+            "XPLMTextureAtlasDrawIn",
+            "XPLMTextureAtlasDrawStretched",
+            "XPLMTextureAtlasDrawScaled",
+            "XPLMTextureAtlasDrawMesh",
+        ]
+    );
+    assert!(
+        drawn.iter().all(|seen| seen.subject == handle),
+        "every draw is made with this atlas: {drawn:?}"
+    );
+    assert!(
+        drawn.iter().all(|seen| seen.tint == tint.as_raw()),
+        "the tint reaches every entry point that has one"
+    );
+    assert_eq!(
+        drawn.iter().map(|seen| seen.index).collect::<Vec<_>>(),
+        vec![Some(3), Some(4), Some(5), Some(6), Some(7)]
+    );
+
+    // The panel geometry in the order each entry point takes it: a corner, then left/top/right/
+    // bottom twice over, then the destination, the pivot, the two factors and the turn.
+    assert_eq!(drawn[0].scalars, vec![12.0, 200.0]);
+    assert_eq!(drawn[1].scalars, vec![10.0, 90.0, 210.0, 30.0]);
+    assert_eq!(drawn[2].scalars, vec![10.0, 90.0, 210.0, 30.0]);
+    assert_eq!(
+        drawn[3].scalars,
+        vec![120.0, 120.0, 16.0, 4.0, 2.0, 0.5, 45.0]
+    );
+    assert_eq!(
+        drawn[4]
+            .mesh
+            .clone()
+            .expect("a mesh draw carries its vertices"),
+        TRIANGLE
+            .iter()
+            .map(|vertex| (vertex.x, vertex.y, vertex.s, vertex.t))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_white_tint_is_the_identity_the_header_names() {
+    let _guard = serialized();
+    reset();
+
+    let (atlas, _) = baked_atlas();
+    let mut surface = root();
+    surface.draw_image(&atlas, 0, Color::WHITE, Point::from_xy(0.0, 0.0));
+
+    assert_eq!(
+        last_image().tint,
+        Color::rgba(1.0, 1.0, 1.0, 1.0).as_raw(),
+        "`XPLMMakeColor(1, 1, 1, 1)` is no tinting, and so is `Color::WHITE`"
+    );
+}
+
+#[test]
+fn an_index_above_a_signed_int_arrives_as_xplanes_own_no_such_image() {
+    let _guard = serialized();
+    reset();
+
+    let (atlas, _) = baked_atlas();
+    let mut surface = root();
+    surface.draw_image(
+        &atlas,
+        ImageIndex::MAX,
+        Color::WHITE,
+        Point::from_xy(0.0, 0.0),
+    );
+
+    assert_eq!(
+        last_image().index,
+        Some(-1),
+        "an index no add handed out is outside what the header defines, so it arrives as X-Plane's \
+         own 'no image' value rather than a wrapped arbitrary one"
+    );
+}
+
+#[test]
+fn a_texture_source_arrives_as_the_number_xplane_gives_it() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface.draw_texture_in(
+        TextureSource::WeatherRadar1,
+        Color::WHITE,
+        Rect::from_left_top_right_bottom(20, 220, 220, 20),
+    );
+    surface.draw_texture_in(
+        TextureSource::WeatherRadar2,
+        Color::BLACK,
+        Rect::from_left_top_right_bottom(0, 8, 8, 0),
+    );
+
+    let drawn = images();
+    assert_eq!(
+        drawn.iter().map(|seen| seen.subject).collect::<Vec<_>>(),
+        vec![0, 1],
+        "each source reaches X-Plane as its own header number, not as a position in this list"
+    );
+    assert_eq!(
+        drawn[0].scalars,
+        vec![20.0, 220.0, 220.0, 20.0],
+        "left, top, right, bottom - whole numbers, because this entry point takes ints"
+    );
+    assert_eq!(drawn[1].tint, Color::BLACK.as_raw());
+    assert!(
+        drawn.iter().all(|seen| seen.index.is_none()),
+        "a texture source has no image index to carry"
+    );
+}
+
+#[test]
+fn one_texture_vertex_array_means_the_same_thing_to_both_mesh_commands() {
+    let _guard = serialized();
+    reset();
+
+    let (atlas, handle) = baked_atlas();
+    let mut surface = root();
+    surface.draw_image_mesh(&atlas, 2, Color::WHITE, &TRIANGLE);
+    surface.draw_texture_mesh(TextureSource::WeatherRadar1, Color::WHITE, &TRIANGLE);
+
+    let drawn = images();
+    let meshes = drawn
+        .iter()
+        .map(|seen| {
+            seen.mesh
+                .clone()
+                .expect("a mesh command records its vertices")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(meshes[0], meshes[1]);
+    assert_eq!(
+        meshes[0],
+        vec![
+            (0.0, 0.0, 0.0, 0.0),
+            (1.0, 0.0, 1.0, 0.0),
+            (0.5, 1.0, 0.5, 1.0)
+        ],
+        "all four floats of a vertex arrive unchanged: they are per image and per texture, never \
+         per sheet, so one array serves both commands"
+    );
+    assert_eq!(drawn[0].subject, handle);
+    assert_eq!(drawn[1].subject, 0);
+    assert_eq!(drawn[0].index, Some(2));
+    assert_eq!(
+        drawn
+            .iter()
+            .map(|seen| seen.scalars.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![3.0], vec![3.0]],
+        "each mesh is sent with the length of the slice it came from"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_mesh_shorter_than_a_triangle_is_refused_in_a_debug_build() {
+    let _guard = serialized();
+    reset();
+
+    let (atlas, _) = baked_atlas();
+    let mut surface = root();
+    let two = &TRIANGLE[..2];
+
+    let atlas_short = catch_unwind(AssertUnwindSafe(|| {
+        surface.draw_image_mesh(&atlas, 0, Color::WHITE, two);
+    }))
+    .is_err();
+    let source_short = catch_unwind(AssertUnwindSafe(|| {
+        surface.draw_texture_mesh(TextureSource::WeatherRadar1, Color::WHITE, two);
+    }))
+    .is_err();
+
+    assert!(atlas_short, "two vertices cannot be a triangle strip");
+    assert!(source_short, "nor the source's");
+    assert!(
+        images().is_empty(),
+        "the assertion fires before either entry point is called"
+    );
+}
+
+#[test]
+fn a_baked_atlas_draws_from_a_rotated_surface() {
+    let _guard = serialized();
+    reset();
+
+    let (atlas, _) = baked_atlas();
+    let mut surface = root();
+
+    surface
+        .transform()
+        .rotate(Point::from_xy(120.0, 120.0), 30.0)
+        .expect("finite rotation")
+        .perform(|rotated| {
+            rotated.draw_image_in(
+                &atlas,
+                0,
+                Color::WHITE,
+                Rect::from_left_top_right_bottom(0.0, 10.0, 10.0, 0.0),
+            );
+            rotated.draw_texture_in(
+                TextureSource::WeatherRadar1,
+                Color::WHITE,
+                Rect::from_left_top_right_bottom(0, 10, 10, 0),
+            );
+        });
+
+    assert_eq!(
+        calls()
+            .iter()
+            .filter(|call| call.ends_with("DrawIn"))
+            .copied()
+            .collect::<Vec<_>>(),
+        vec!["XPLMTextureAtlasDrawIn", "XPLMTextureSourceDrawIn"],
+        "neither the atlas draws nor the texture sources are on the header's list of calls that \
+         need an axis-aligned rectangle, so a rotation leaves them alone"
+    );
+}
+
+#[test]
+fn an_atlas_and_a_font_are_their_own_handles() {
+    let _guard = serialized();
+    reset();
+
+    let font = stub_font();
+    let atlas = stub_atlas();
+
+    assert_eq!(fonts().created.len(), 1);
+    assert_eq!(atlases().created.len(), 1);
+    assert_ne!(
+        fonts().created[0],
+        atlases().created[0],
+        "two counters, two handles: the atlas is not the font's handle restated"
+    );
+    drop(font);
+    drop(atlas);
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMCreateFont",
+            "XPLMCreateTextureAtlas",
+            "XPLMDestroyFont",
+            "XPLMDestroyTextureAtlas",
+        ],
+        "each is released by its own type's `Drop`, in the order they went out of scope"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_atlas_released_on_another_thread_panics_before_the_sdk_call() {
+    let _guard = serialized();
+    reset();
+
+    let atlas = stub_atlas();
+
+    // `TextureAtlas` is `!Send`, so reaching another thread needs the kind of `unsafe` a handle
+    // stashed in a `static`, or leaked and reclaimed later, would effectively perform.
+    struct SendAtlas(*mut TextureAtlas<Unbaked>);
+    // SAFETY: test-only stand-in for that pattern; the atlas is dropped exactly once, in the
+    // spawned thread.
+    unsafe impl Send for SendAtlas {}
+    impl SendAtlas {
+        fn into_raw(self) -> *mut TextureAtlas<Unbaked> {
+            self.0
+        }
+    }
+
+    let raw = SendAtlas(Box::into_raw(Box::new(atlas)));
+    let panicked = std::thread::spawn(move || {
+        catch_unwind(AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(raw.into_raw()) });
+        }))
+        .is_err()
+    })
+    .join()
+    .expect("the guard must panic, not abort the process");
+
+    assert!(
+        panicked,
+        "dropping an atlas off the thread that created it must panic in a debug build"
+    );
+    assert!(
+        atlases().destroyed.is_empty(),
+        "the guard must fire before `XPLMDestroyTextureAtlas`, not after it"
     );
 }
