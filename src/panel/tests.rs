@@ -48,7 +48,7 @@ use super::*;
 use crate::geometry::{Point, Rect, Size};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::num::NonZeroU32;
-use std::os::raw::c_int;
+use std::os::raw::{c_int, c_uint};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -115,6 +115,7 @@ fn reset() {
     *record(&LAST_ARGS) = None;
     *record(&FONTS) = FontStubs::empty();
     *record(&ATLASES) = AtlasStubs::empty();
+    *record(&STENCIL) = StencilStubs::empty();
 }
 
 /// Records that a symbol was called, by name.
@@ -1319,6 +1320,74 @@ pub unsafe extern "C" fn XPLMTextureSourceDrawMesh(
     );
 }
 
+// ---- The stencil family ------------------------------------------------
+
+/// What the stencil entry points saw. `EndSetup` and `Clear` carry no arguments and so live in
+/// `CALLS` alone; the two that take the pair are recorded there too, because which pair arrived
+/// with which call is the entire content of this family.
+#[derive(Default)]
+struct StencilStubs {
+    /// Every `XPLMBeginSetupStencilMask` and `XPLMUseStencilMask` call, in call order.
+    paired: Vec<SeenStencil>,
+}
+
+impl StencilStubs {
+    const fn empty() -> Self {
+        StencilStubs { paired: Vec::new() }
+    }
+}
+
+/// One stencil call that took the pair, as `c_uint` received it - which is how "the `u8` arrived
+/// whole" is visible at the other end.
+#[derive(Debug, Clone, PartialEq)]
+struct SeenStencil {
+    name: &'static str,
+    bits: u32,
+    mask: u32,
+}
+
+static STENCIL: Mutex<StencilStubs> = Mutex::new(StencilStubs::empty());
+
+/// The pair-taking calls as `(entry point, bits, mask)`, in call order: the shape almost every
+/// assertion below is about, including the ones about calls that come between two of them.
+fn stencil_pairs() -> Vec<(&'static str, u32, u32)> {
+    record(&STENCIL)
+        .paired
+        .iter()
+        .map(|call| (call.name, call.bits, call.mask))
+        .collect()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMBeginSetupStencilMask(bits: c_uint, mask: c_uint) {
+    saw("XPLMBeginSetupStencilMask");
+    record(&STENCIL).paired.push(SeenStencil {
+        name: "XPLMBeginSetupStencilMask",
+        bits,
+        mask,
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMEndSetupStencilMask() {
+    saw("XPLMEndSetupStencilMask");
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMUseStencilMask(bits: c_uint, mask: c_uint) {
+    saw("XPLMUseStencilMask");
+    record(&STENCIL).paired.push(SeenStencil {
+        name: "XPLMUseStencilMask",
+        bits,
+        mask,
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMClearStencilMask() {
+    saw("XPLMClearStencilMask");
+}
+
 // ---- Fixtures ---------------------------------------------------------
 
 /// A root surface: what one callback's worth of painting starts from.
@@ -1508,11 +1577,6 @@ fn the_vertex_types_are_the_sdk_structs() {
     assert_eq!(
         std::mem::size_of::<TextureVertex>(),
         std::mem::size_of::<xplm_sys::XPLMTextureVertex_t>()
-    );
-    // Every marker instantiation is the same size, so later code can restate a phase.
-    assert_eq!(
-        std::mem::size_of::<GraphicsContext<'_, Unrotated, Drawing>>(),
-        std::mem::size_of::<GraphicsContext<'_, Rotated, Drawing>>()
     );
 }
 
@@ -3508,5 +3572,507 @@ fn an_atlas_released_on_another_thread_panics_before_the_sdk_call() {
     assert!(
         atlases().destroyed.is_empty(),
         "the guard must fire before `XPLMDestroyTextureAtlas`, not after it"
+    );
+}
+
+// ---- Stencil masks -----------------------------------------------------
+
+/// The window in call order: one `Begin`, then the geometry that marks the bits, then one `End` -
+/// and the closure's answer back out at the call.
+#[test]
+fn a_window_is_begin_then_the_painting_then_end() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    let corners = surface.setup_stencil_mask(0b0000_0010, 0b0000_0010, |stencil| {
+        stencil.polygon(Color::WHITE, &QUAD);
+        QUAD.len()
+    });
+
+    assert_eq!(
+        corners, 4,
+        "a closure that reports what it painted gets the answer handed back"
+    );
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMBeginSetupStencilMask",
+            "XPLMPolygon",
+            "XPLMEndSetupStencilMask"
+        ],
+        "the painting has to land between the two halves, since that is the only way it marks a \
+         stencil instead of the screen"
+    );
+    assert_eq!(
+        stencil_pairs(),
+        vec![("XPLMBeginSetupStencilMask", 2, 2)],
+        "one `Begin`, with the pair as it was written"
+    );
+}
+
+/// A `?` inside a window must not leave the SDK in setup mode. That is the failure the guard is
+/// for: every later drawing in the process would mark a stencil instead of painting, with nothing
+/// logged about why the screens went blank.
+#[test]
+fn the_pair_is_closed_when_the_closure_leaves_early() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    let outcome: Result<usize, &str> = surface.setup_stencil_mask(1, 1, |stencil| {
+        stencil.polygon(Color::WHITE, &QUAD);
+        Err("the painter gave up")
+    });
+
+    assert_eq!(outcome, Err("the painter gave up"));
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMBeginSetupStencilMask",
+            "XPLMPolygon",
+            "XPLMEndSetupStencilMask"
+        ]
+    );
+}
+
+/// Unwinding is the other way out of a closure, and the pair closes on that one too.
+#[test]
+fn the_pair_is_closed_when_the_closure_panics() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        surface.setup_stencil_mask(1, 1, |stencil| {
+            stencil.polygon(Color::WHITE, &QUAD);
+            panic!("a mask painter blew up")
+        });
+    }));
+
+    assert!(unwound.is_err(), "the panic is the caller's to see");
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMBeginSetupStencilMask",
+            "XPLMPolygon",
+            "XPLMEndSetupStencilMask"
+        ]
+    );
+}
+
+/// The phase change is a restatement of the surface that was already there, so everything the
+/// surface had is still there inside the window - which is a fact about the value, not only about
+/// the code compiling.
+#[test]
+fn a_window_restates_the_phase_and_keeps_the_surface() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface.set_line_cap(LineCap::Round);
+    let cap_inside = surface.setup_stencil_mask(1, 1, |stencil| stencil.line_cap());
+
+    assert_eq!(
+        cap_inside,
+        LineCap::Round,
+        "the closure paints with the same surface, not with a fresh one that forgot the cap"
+    );
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMSetLineCap",
+            "XPLMBeginSetupStencilMask",
+            "XPLMEndSetupStencilMask"
+        ]
+    );
+}
+
+/// X-Plane asks that "stencil testing must be off (see XPLMUseStencilMask) when you call this"
+/// and gives no way to ask whether it is, so the surface's own record answers - and a plugin that
+/// drew through one mask and came back for another is not left in the middle of a documented must.
+#[test]
+fn a_selection_is_stopped_before_a_window_opens() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface.use_stencil_mask(0b0000_0001, 0b0000_0001);
+    surface.setup_stencil_mask(0b0000_0010, 0b0000_0010, |stencil| {
+        stencil.polygon(Color::WHITE, &QUAD);
+    });
+
+    assert_eq!(
+        stencil_pairs(),
+        vec![
+            ("XPLMUseStencilMask", 1, 1),
+            ("XPLMUseStencilMask", 0, 0),
+            ("XPLMBeginSetupStencilMask", 2, 2),
+        ],
+        "the `(0, 0)` in the middle is a call this crate made, and its position is only reachable \
+         from a record of what was selected"
+    );
+}
+
+/// "After this call, drawing commands once again render to the screen, and stencil testing is
+/// off", so the surface knows the test is over and the second window has nothing to undo.
+#[test]
+fn a_window_leaves_testing_off_so_the_next_window_costs_nothing() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface.setup_stencil_mask(1, 1, |_| {});
+    surface.setup_stencil_mask(2, 2, |_| {});
+
+    assert_eq!(
+        stencil_pairs(),
+        vec![
+            ("XPLMBeginSetupStencilMask", 1, 1),
+            ("XPLMBeginSetupStencilMask", 2, 2),
+        ],
+        "no `(0, 0)` between them"
+    );
+}
+
+/// The selection is X-Plane state with no stack, like the line cap, so a scope inherits it and
+/// gives it back. The restore lands inside the pushed transform: a scope's own changes are
+/// unwound first, then the stack it pushed.
+#[test]
+fn a_scope_inherits_a_selection_and_leaves_it_as_it_found_it() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface
+        .transform()
+        .translate(1.0, 0.0)
+        .expect("finite offset")
+        .perform(|inner| inner.use_stencil_mask(0b0000_0001, 0b0000_0001));
+
+    assert_eq!(
+        stencil_pairs(),
+        vec![("XPLMUseStencilMask", 1, 1), ("XPLMUseStencilMask", 0, 0)]
+    );
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMTransformPush",
+            "XPLMTransformTranslate",
+            "XPLMUseStencilMask",
+            "XPLMUseStencilMask",
+            "XPLMTransformPop",
+        ],
+        "the second one is the scope putting back the 'nothing selected' it inherited"
+    );
+}
+
+/// The interesting half of that inheritance: a window inside a scope ends the selection the
+/// parent was drawing through, and the scope gives it back on the way out - otherwise the parent
+/// would go on drawing believing a mask was clipping it when nothing was.
+#[test]
+fn a_window_inside_a_scope_gives_the_parents_selection_back() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface.use_stencil_mask(0b0000_0001, 0b0000_0001);
+    surface.transform().perform(|inner| {
+        inner.setup_stencil_mask(0b0000_0010, 0b0000_0010, |_| {});
+    });
+
+    assert_eq!(
+        stencil_pairs(),
+        vec![
+            ("XPLMUseStencilMask", 1, 1),
+            ("XPLMUseStencilMask", 0, 0),
+            ("XPLMBeginSetupStencilMask", 2, 2),
+            ("XPLMUseStencilMask", 1, 1),
+        ],
+        "stop for the window, then back to the parent's own mask: four calls for a rule X-Plane \
+         states as a must and cannot be queried"
+    );
+}
+
+/// The other half of that restore, and the half that cannot be done: a scope gives back the
+/// *selection* it changed, but the eight masks are one buffer X-Plane cannot read back, so a nested
+/// window that records over a bit leaves its shapes there for the parent to clip with.
+#[test]
+fn a_scope_restores_the_selection_and_not_the_mask_contents() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    // The parent's dial, in bit 1.
+    surface.setup_stencil_mask(0b0000_0001, 0b0000_0001, |stencil| {
+        stencil.polygon(Color::WHITE, &QUAD);
+    });
+    // A nested scope recording over the same bit: allowed, and there is nothing to save.
+    surface.transform().perform(|inner| {
+        inner.setup_stencil_mask(0b0000_0001, 0b0000_0001, |stencil| {
+            stencil.polygon(Color::WHITE, &QUAD);
+        });
+    });
+    // So the parent's next selection of bit 1 clips to the nested shape.
+    surface.use_stencil_mask(0b0000_0001, 0b0000_0001);
+
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMBeginSetupStencilMask",
+            "XPLMPolygon",
+            "XPLMEndSetupStencilMask",
+            "XPLMBeginSetupStencilMask",
+            "XPLMPolygon",
+            "XPLMEndSetupStencilMask",
+            "XPLMUseStencilMask",
+        ],
+        "the nested window is the last thing that wrote bit 1, and no call here - or available - \
+         puts the parent's own shape back"
+    );
+}
+
+/// "It is safe to call at any time as a way of asking for a known starting state, even if you
+/// have recorded nothing" - and asking for one that is already known costs nothing extra.
+#[test]
+fn a_clear_is_one_call_and_a_known_starting_state() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface.clear_stencil_mask();
+
+    assert_eq!(calls(), vec!["XPLMClearStencilMask"]);
+    assert!(
+        stencil_pairs().is_empty(),
+        "with nothing selected the precondition is already met, so there is nothing to pay for it"
+    );
+}
+
+/// The two sentences about `XPLMClearStencilMask` that pull in opposite directions: it "does not
+/// change whether stencil testing is on", and "stencil testing must be off" to call it at all.
+/// Meeting the second is one call, and after it the honest answer to the first is off.
+#[test]
+fn a_clear_while_a_mask_is_selected_pays_the_precondition_first() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface.use_stencil_mask(0b0000_0001, 0b0000_0001);
+    surface.clear_stencil_mask();
+    // And the surface is left believing what X-Plane is left doing, so the next window is cheap.
+    surface.setup_stencil_mask(0b0000_0010, 0b0000_0010, |_| {});
+
+    assert_eq!(
+        stencil_pairs(),
+        vec![
+            ("XPLMUseStencilMask", 1, 1),
+            ("XPLMUseStencilMask", 0, 0),
+            ("XPLMBeginSetupStencilMask", 2, 2),
+        ]
+    );
+}
+
+/// `(0, 0)` is not a value this crate invented, and it is worth one call rather than a flag: it
+/// is what X-Plane reads as "not testing", so the window behind it has nothing left to undo.
+#[test]
+fn zero_for_both_stops_the_test_and_saves_the_next_call() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface.use_stencil_mask(1, 1);
+    surface.use_stencil_mask(0, 0);
+    surface.setup_stencil_mask(2, 2, |_| {});
+
+    assert_eq!(
+        stencil_pairs(),
+        vec![
+            ("XPLMUseStencilMask", 1, 1),
+            ("XPLMUseStencilMask", 0, 0),
+            ("XPLMBeginSetupStencilMask", 2, 2),
+        ]
+    );
+}
+
+/// The range half of X-Plane's two rules lives in the argument types, so the widest legal pair,
+/// a multi-bit test and the top bit all arrive exactly as written: "out-of-range values are not
+/// truncated for you" is X-Plane's problem only for a number a `u8` cannot hold.
+#[test]
+fn a_pair_of_bytes_arrives_whole() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface.setup_stencil_mask(u8::MAX, u8::MAX, |_| {});
+    surface.use_stencil_mask(0b0101_0101, 0b1111_1111);
+    surface.use_stencil_mask(0b1000_0000, 0b1000_0000);
+
+    assert_eq!(
+        stencil_pairs(),
+        vec![
+            ("XPLMBeginSetupStencilMask", 255, 255),
+            ("XPLMUseStencilMask", 0b0101_0101, 0b1111_1111),
+            ("XPLMUseStencilMask", 0b1000_0000, 0b1000_0000),
+        ]
+    );
+}
+
+#[test]
+#[should_panic(expected = "XPLMUseStencilMask: every bit set in bits must also be set in mask")]
+fn a_bit_outside_the_mask_panics_naming_the_entry_point() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface.use_stencil_mask(0b0000_0010, 0b0000_0001);
+}
+
+/// Both commands refuse the same pair, and neither reaches X-Plane to be ignored: a bit outside
+/// the mask is a bug in the calling code, and the debug assertion says so on the line that made
+/// it instead of in a log file several frames later.
+#[test]
+fn an_impossible_pair_reaches_no_entry_point() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    let from_use = catch_unwind(AssertUnwindSafe(|| {
+        surface.use_stencil_mask(0b0000_0010, 0b0000_0001);
+    }));
+    let from_setup = catch_unwind(AssertUnwindSafe(|| {
+        surface.setup_stencil_mask(0b0000_0010, 0b0000_0001, |_| unreachable!());
+    }));
+
+    assert!(from_use.is_err() && from_setup.is_err());
+    assert!(
+        calls().is_empty(),
+        "a refused pair costs nothing at X-Plane - not even the `Begin` of a window whose \
+         painting never happened, which would have needed the guard to close it"
+    );
+}
+
+/// Neither half of this family asks for an unrotated surface, which is a checked fact rather than
+/// an assumption: X-Plane's list of calls that cannot survive a rotation is enumerated, and the
+/// stencil is not on it. It is also the case the feature exists for - a turned needle, clipped.
+#[test]
+fn a_mask_can_be_recorded_and_selected_while_rotated() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface
+        .transform()
+        .rotate(Point::from_xy(50.0, 50.0), 45.0)
+        .expect("finite rotation")
+        .perform(|rotated| {
+            rotated.setup_stencil_mask(1, 1, |stencil| stencil.polygon(Color::WHITE, &QUAD));
+            rotated.use_stencil_mask(1, 1);
+        });
+
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMTransformPush",
+            "XPLMTransformRotate",
+            "XPLMBeginSetupStencilMask",
+            "XPLMPolygon",
+            "XPLMEndSetupStencilMask",
+            "XPLMUseStencilMask",
+            "XPLMUseStencilMask",
+            "XPLMTransformPop",
+        ],
+        "a recording and a selection from a rotated surface, and the scope's own restore of the \
+         mask it selected - all of it inside one pushed rotation"
+    );
+}
+
+/// The mask geometry is allowed to move: inside the window a plugin opens an ordinary transform
+/// scope, and the clip set is the only thing that window does not have.
+#[test]
+fn a_window_can_open_a_transform_scope_for_its_geometry() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface.setup_stencil_mask(1, 1, |stencil| {
+        stencil
+            .transform()
+            .translate(10.0, 20.0)
+            .expect("finite offset")
+            .perform(|inner| inner.polygon(Color::WHITE, &QUAD));
+    });
+
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMBeginSetupStencilMask",
+            "XPLMTransformPush",
+            "XPLMTransformTranslate",
+            "XPLMPolygon",
+            "XPLMTransformPop",
+            "XPLMEndSetupStencilMask",
+        ],
+        "the scope is nested inside the window, so the shape marks the stencil where it was moved \
+         to and the window still closes last"
+    );
+}
+
+/// An atlas image is X-Plane's own way "to record a mask that is not simply a polygon", so the
+/// alpha-tested forms have to be reachable inside a window - a phase that blocked them would
+/// block the recommended technique.
+#[test]
+fn an_atlas_draw_is_reachable_inside_a_window() {
+    let _guard = serialized();
+    reset();
+
+    let (atlas, _) = baked_atlas();
+    reset();
+    let mut surface = root();
+    surface.setup_stencil_mask(1, 1, |stencil| {
+        stencil.draw_image(&atlas, 0, Color::WHITE, Point::from_xy(0.0, 0.0));
+    });
+
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMBeginSetupStencilMask",
+            "XPLMTextureAtlasDrawAt",
+            "XPLMEndSetupStencilMask"
+        ]
+    );
+    assert_eq!(last_image().name, "XPLMTextureAtlasDrawAt");
+}
+
+/// The `const` assertion beside the surface, stated as a test too: a phase change is a pointer
+/// restatement, so an instantiation that grew or reordered a field would be unsound rather than
+/// merely different, and that is worth a failing test with this name.
+#[test]
+fn every_surface_instantiation_has_the_layout_a_phase_change_needs() {
+    type Root = GraphicsContext<'static, Unrotated, Drawing>;
+    let root = (std::mem::size_of::<Root>(), std::mem::align_of::<Root>());
+    assert_eq!(
+        std::mem::size_of::<GraphicsContext<'_, Rotated, Drawing>>(),
+        root.0
+    );
+    assert_eq!(
+        std::mem::align_of::<GraphicsContext<'_, Rotated, Drawing>>(),
+        root.1
+    );
+    assert_eq!(
+        std::mem::size_of::<GraphicsContext<'_, Unrotated, MaskSetup>>(),
+        root.0
+    );
+    assert_eq!(
+        std::mem::align_of::<GraphicsContext<'_, Unrotated, MaskSetup>>(),
+        root.1
+    );
+    assert_eq!(
+        std::mem::size_of::<GraphicsContext<'_, Rotated, MaskSetup>>(),
+        root.0
+    );
+    assert_eq!(
+        std::mem::align_of::<GraphicsContext<'_, Rotated, MaskSetup>>(),
+        root.1
     );
 }

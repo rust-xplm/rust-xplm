@@ -81,7 +81,26 @@
 //! gets a `Rotated` surface, on which those commands are not part of the type.
 //! Setting a clip and *then* rotating stays legal.
 //!
+//! That list is X-Plane's, and it is the whole rule: nothing else here cares about rotation. A
+//! [`TextureSource`](crate::panel::TextureSource) is drawn into a rectangle but is not one of the
+//! six, and a stencil mask clips to a shape rather than to an axis, so both halves of that family -
+//! recording a mask and drawing through one - work while a rotation is in effect.
+//!
 //! [`rotate`]: crate::panel::GraphicsTransform::rotate
+//!
+//! # Phases
+//!
+//! The other marker on a surface is what that surface is being used *for*, and every state of it
+//! takes commands away rather than giving any back.
+//! [`Drawing`](crate::panel::Drawing) is a callback's own surface and
+//! every scope's: painting into the state currently in force.
+//! [`MaskSetup`](crate::panel::MaskSetup) is what
+//! [`setup_stencil_mask`] hands its closure while geometry marks stencil bits instead of painting,
+//! and the commands that may not run in the middle of that pair - selecting a mask, erasing them
+//! all - are not part of it, which is how X-Plane's two "may not be called between
+//! `XPLMBeginSetupStencilMask` and `XPLMEndSetupStencilMask`" become unwritable.
+//!
+//! [`setup_stencil_mask`]: crate::panel::GraphicsContext::setup_stencil_mask
 //!
 //! # Atlas states
 //!
@@ -110,6 +129,7 @@ mod atlas;
 mod context;
 mod fonts;
 mod primitives;
+mod stencil;
 mod texture_source;
 mod transform;
 
@@ -117,7 +137,9 @@ pub use atlas::{
     grid_cell, AtlasState, Baked, ImageIndex, ImagePlacement, TextureAtlas, TextureAtlasBaked,
     Unbaked,
 };
-pub use context::{ClipTarget, Drawing, GraphicsContext, Phase, Rotated, Rotation, Unrotated};
+pub use context::{
+    ClipTarget, Drawing, GraphicsContext, MaskSetup, Phase, Rotated, Rotation, Unrotated,
+};
 pub use fonts::{CharSet, Font, FontMetrics, Justification, TextDrawParams};
 pub use texture_source::TextureSource;
 pub use transform::{GraphicsTransform, TransformError};

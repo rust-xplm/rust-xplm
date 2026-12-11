@@ -74,6 +74,34 @@
   alive, drawn into a rectangle or onto the same mesh - and silently skipped on an aircraft that
   has no such hardware, which is a reason to draw a placeholder underneath rather than an error
   to handle.
+* Added `xplm::panel::MaskSetup` and the three stencil commands on a surface (requires
+  `xplm440`): clipping drawing to a shape instead of to a rectangle. `setup_stencil_mask` records
+  a mask from the shapes its closure paints and hands back what the closure returned,
+  `use_stencil_mask` selects one - `(0, 0)` stops clipping - and `clear_stencil_mask` erases all
+  eight. `Begin`/`End` is a pair, so it is one scoped call whose window closes on the way out
+  whether the closure leaves by value, by `?` or by panic, because an SDK left in setup mode marks
+  every later plugin's drawing on the stencil instead of the screen. Inside the window the closure
+  paints on a surface in the `MaskSetup` phase, and three documented rules become unwritable
+  because of it: selecting or erasing a mask mid-pair, both of which ask for `Drawing` instead; a
+  scissor inside a window, since nothing is being clipped to the screen while geometry marks a bit
+  and so `ClipTarget` excludes `MaskSetup`; and a window inside a window. Marking the phase is the
+  only thing that changes about the value, so the closure's surface is the same surface with its
+  marker restated - this module's one pointer cast, guarded by `const` assertions comparing every
+  instantiation's size, alignment and each state field's offset, because a phase change that was
+  not layout-preserving would be a silent hole in every rule above and that is worth proving
+  rather than reasoning about. Both arguments are `u8`, so X-Plane's "must be in the range 0 to
+  255 ... out-of-range values are not truncated for you" stops existing at the boundary, and the
+  rule `u8` cannot carry - every bit set in `bits` must also be set in `mask` - is a debug
+  assertion, since X-Plane answers a broken pair by logging it and ignoring the call, and
+  panicking a release build over a mistake the simulator was going to shrug at is the harsher of
+  the two outcomes. Two of the three commands state that stencil testing must be off and neither
+  can be asked whether it is, so the surface keeps the selection it made exactly as it keeps the
+  line cap: a window clears a selection before it opens, `EndSetup` really does end the test, and a
+  scope that selected a mask puts back what it inherited - four calls in the log for a rule with no
+  way to query it, and none of them in the plugin's way. And nothing here asks for an unrotated
+  surface: X-Plane's list of calls a rotation forbids is enumerated and the stencil is not on
+  it, which is the case the feature exists for - a turned needle, clipped to a shape - so
+  `panel_g1000` records its dial's round face into one bit and draws the horizon through it.
 * Split avionics' draw hooks by content type, so a panel-graphics device can never be handed
   an OpenGL callback (breaking, on the unreleased 4.4 surface). `ScreenDraw` and
   `BuiltinDraw` are now documented as what they always were - the OpenGL-content hooks - and

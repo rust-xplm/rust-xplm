@@ -43,7 +43,9 @@
 //! The drawing surface, and the markers that decide which commands it has.
 //!
 //! Both marker axes apply to `GraphicsContext` and to `GraphicsTransform`, so they live
-//! apart from both.
+//! apart from both. The surface also owns the two pieces of X-Plane state that have no
+//! stack and no getter - the line cap and the stencil selection - so that a scope can
+//! leave them as it found them.
 
 use super::private::Sealed;
 use super::LineCap;
@@ -53,6 +55,36 @@ use std::marker::PhantomData;
 /// The zero-sized type a [`GraphicsContext`]'s lifetime is a borrow of, so a context
 /// cannot outlive the callback that issued it. Never constructed.
 struct Callback;
+
+/// Which stencil bits a mask selection tests against: the pair `XPLMUseStencilMask` takes,
+/// as the surface remembers it.
+///
+/// X-Plane gives the stencil buffer no stack and no getter, and two of its commands state
+/// "stencil testing must be off" as a precondition with nothing to query it - so the answer
+/// lives here, which is the same reason [`GraphicsContext`] keeps a line cap.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct StencilSelection {
+    /// The reference pattern, as `XPLMUseStencilMask` received it.
+    pub(crate) bits: u8,
+    /// The bits of the stencil buffer that take part in the test.
+    pub(crate) mask: u8,
+}
+
+impl StencilSelection {
+    /// Stencil testing off - the SDK's own `(0, 0)`, and the state a callback both starts
+    /// and ends in because X-Plane puts it there.
+    pub(crate) const OFF: Self = StencilSelection { bits: 0, mask: 0 };
+
+    /// The pair, as an `XPLMUseStencilMask` call received it.
+    pub(crate) const fn new(bits: u8, mask: u8) -> Self {
+        StencilSelection { bits, mask }
+    }
+
+    /// Whether anything is being clipped by a mask at all.
+    pub(crate) const fn is_off(self) -> bool {
+        self.bits == 0 && self.mask == 0
+    }
+}
 
 /// Whether a rotation can be in effect where this value is being used. What a value is
 /// being *used for* is the other axis, [`Phase`].
@@ -89,10 +121,29 @@ pub enum Drawing {}
 impl Sealed for Drawing {}
 impl Phase for Drawing {}
 
+/// Painting into the stencil buffer instead of onto the screen, which is what
+/// [`setup_stencil_mask`] puts a surface in for as long as its closure runs.
+///
+/// Every command the phase takes away follows from what X-Plane says the mode does: "drawing
+/// commands write to the stencil buffer *instead of* to the screen". Nothing is being clipped, so
+/// the clip set is not part of this value, and X-Plane forbids selecting or erasing a mask in the
+/// middle of the pair, so neither of those is part of it either.
+///
+/// [`setup_stencil_mask`]: crate::panel::GraphicsContext::setup_stencil_mask
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum MaskSetup {}
+
+impl Sealed for MaskSetup {}
+impl Phase for MaskSetup {}
+
 /// The phases in which something is actually being clipped.
 ///
 /// A grouping trait rather than an `impl` block per phase per command: Rust has no negative
 /// bounds, so one `impl<P: ClipTarget>` keeps the pairs in step by construction.
+///
+/// [`MaskSetup`] is deliberately absent: geometry that is marking a stencil bit is not being
+/// drawn to the screen, so there is no rectangle for a scissor to clip and a call that asked for
+/// one would be a bug the types can simply not write.
 pub trait ClipTarget: Phase {}
 
 impl ClipTarget for Drawing {}
@@ -126,6 +177,14 @@ pub struct GraphicsContext<'p, R: Rotation = Unrotated, P: Phase = Drawing> {
     line_cap: LineCap,
     /// The cap to re-issue when this surface ends: the one that was in force before it.
     restored_cap: LineCap,
+    /// The mask selection this surface will draw through, as far as this crate knows. A selection
+    /// is per-scope state worth tracking; the eight masks it picks among are one shared buffer with
+    /// nothing to read back, so they are not. See [`StencilSelection`] and [`use_stencil_mask`].
+    ///
+    /// [`use_stencil_mask`]: GraphicsContext::use_stencil_mask
+    stencil: StencilSelection,
+    /// The selection to re-issue when this surface ends: the one that was in force before it.
+    restored_stencil: StencilSelection,
     /// The borrow of the callback that issued this surface.
     _anchor: PhantomData<&'p mut Callback>,
     /// Ties the markers to the type; both are zero-sized and never values.
@@ -134,24 +193,58 @@ pub struct GraphicsContext<'p, R: Rotation = Unrotated, P: Phase = Drawing> {
     _not_send: PhantomData<*const ()>,
 }
 
-// No field may depend on a marker: later code in this module restates a surface's phase to
-// hand it to a command set that exists for one phase only, and that is only sound while
-// every instantiation has the same layout.
-static_assert!(
-    std::mem::size_of::<GraphicsContext<'_, Unrotated, Drawing>>()
-        == std::mem::size_of::<GraphicsContext<'_, Rotated, Drawing>>()
-);
+// No field may depend on a marker: [`GraphicsContext::restated`] turns one instantiation into
+// another, and that is a restatement rather than type punning only while every instantiation
+// has the same size, the same alignment and the same field offsets. The markers are uninhabited
+// and zero-sized, so they do, and `static_assert!` keeps it that way: a future field behind a
+// marker would break here instead of silently mis-aiming every rule the phase axis buys.
+macro_rules! assert_surface_layout_matches_the_root {
+    ($rotation:ty, $phase:ty) => {
+        static_assert!(
+            std::mem::size_of::<GraphicsContext<'_, $rotation, $phase>>()
+                == std::mem::size_of::<GraphicsContext<'_, Unrotated, Drawing>>()
+        );
+        static_assert!(
+            std::mem::align_of::<GraphicsContext<'_, $rotation, $phase>>()
+                == std::mem::align_of::<GraphicsContext<'_, Unrotated, Drawing>>()
+        );
+        // Size alone would still let a reordered field land somewhere else.
+        static_assert!(
+            std::mem::offset_of!(GraphicsContext<'_, $rotation, $phase>, line_cap)
+                == std::mem::offset_of!(GraphicsContext<'_, Unrotated, Drawing>, line_cap)
+        );
+        static_assert!(
+            std::mem::offset_of!(GraphicsContext<'_, $rotation, $phase>, restored_cap)
+                == std::mem::offset_of!(GraphicsContext<'_, Unrotated, Drawing>, restored_cap)
+        );
+        static_assert!(
+            std::mem::offset_of!(GraphicsContext<'_, $rotation, $phase>, stencil)
+                == std::mem::offset_of!(GraphicsContext<'_, Unrotated, Drawing>, stencil)
+        );
+        static_assert!(
+            std::mem::offset_of!(GraphicsContext<'_, $rotation, $phase>, restored_stencil)
+                == std::mem::offset_of!(GraphicsContext<'_, Unrotated, Drawing>, restored_stencil)
+        );
+    };
+}
+
+assert_surface_layout_matches_the_root!(Rotated, Drawing);
+assert_surface_layout_matches_the_root!(Unrotated, MaskSetup);
+assert_surface_layout_matches_the_root!(Rotated, MaskSetup);
 
 impl<'p> GraphicsContext<'p, Unrotated, Drawing> {
     /// The surface a draw callback paints into.
     ///
     /// Drawing callbacks are not nested, so at the entry of one we are the outermost scope
-    /// and the surface is unrotated; [`LineCap::Butt`] is what the header fixes as the
-    /// value there, so neither is asked for.
+    /// and the surface is unrotated; [`LineCap::Butt`] is what X-Plane fixes as the cap there,
+    /// and stencil testing off is what it promises at the end of every callback, so none of the
+    /// unstacked state is asked for.
     pub(crate) fn root() -> Self {
         GraphicsContext {
             line_cap: LineCap::default(),
             restored_cap: LineCap::default(),
+            stencil: StencilSelection::OFF,
+            restored_stencil: StencilSelection::OFF,
             _anchor: PhantomData,
             _markers: PhantomData,
             _not_send: PhantomData,
@@ -160,12 +253,14 @@ impl<'p> GraphicsContext<'p, Unrotated, Drawing> {
 }
 
 impl<'p, R: Rotation, P: Phase> GraphicsContext<'p, R, P> {
-    /// The surface a `perform` scope paints into: the markers the scope ended with, and
-    /// the cap the surface it was opened from was drawing with.
-    pub(crate) fn scoped(line_cap: LineCap) -> Self {
+    /// The surface a `perform` scope paints into: the markers the scope ended with, and the
+    /// unstacked state the surface it was opened from was drawing with.
+    pub(crate) fn scoped(line_cap: LineCap, stencil: StencilSelection) -> Self {
         GraphicsContext {
             line_cap,
             restored_cap: line_cap,
+            stencil,
+            restored_stencil: stencil,
             _anchor: PhantomData,
             _markers: PhantomData,
             _not_send: PhantomData,
@@ -199,6 +294,34 @@ impl<'p, R: Rotation, P: Phase> GraphicsContext<'p, R, P> {
         unsafe { xplm_sys::XPLMSetLineCap(cap as _) };
     }
 
+    /// This same surface with its phase marker restated, which is how a command set that exists
+    /// in one phase only is handed the surface it asks for.
+    ///
+    /// Nothing about the value changes and no second surface comes into being: the returned
+    /// borrow is the same one, so the caller cannot draw through the original meanwhile and
+    /// there is exactly one `Drop` for it. What makes this a restatement rather than type
+    /// punning is the assertions beside the struct, which prove size, alignment and every state
+    /// field's offset are the same in all instantiations - a phase change that was not
+    /// layout-preserving would be a silent hole in every rule the phase axis buys.
+    pub(crate) fn restated<Q: Phase>(&mut self) -> &mut GraphicsContext<'_, R, Q> {
+        // SAFETY: the layouts are equal by those assertions, and the two types differ only in a
+        // `PhantomData` of an uninhabited marker, which no code can read a value out of.
+        unsafe { &mut *std::ptr::from_mut(self).cast::<GraphicsContext<'_, R, Q>>() }
+    }
+
+    /// The mask selection this surface believes is in force. X-Plane cannot answer that
+    /// question, so it is this crate's own bookkeeping - which is why only the stencil commands
+    /// may change it.
+    pub(crate) fn stencil_in_force(&self) -> StencilSelection {
+        self.stencil
+    }
+
+    /// Records the selection the caller has just asked X-Plane for. Issues nothing itself: the
+    /// call belongs to the command that documents it.
+    pub(crate) fn record_stencil_selection(&mut self, selection: StencilSelection) {
+        self.stencil = selection;
+    }
+
     /// Opens a state change scoped to one closure, inheriting this surface's markers.
     ///
     /// Nothing is pushed yet, and the returned scope holds this surface on loan while it
@@ -226,15 +349,27 @@ impl<'p, R: Rotation, P: Phase> GraphicsContext<'p, R, P> {
     /// # }
     /// ```
     pub fn transform(&mut self) -> GraphicsTransform<'_, R, P> {
-        GraphicsTransform::new(self.line_cap)
+        GraphicsTransform::new(self.line_cap, self.stencil)
     }
 }
 
 impl<R: Rotation, P: Phase> Drop for GraphicsContext<'_, R, P> {
     fn drop(&mut self) {
-        // Only a cap this surface changed is written back; an untouched one costs nothing.
+        // Only state this surface changed is written back; untouched state costs nothing. Both
+        // of these are X-Plane state with no stack, so this is the stack.
         if self.line_cap != self.restored_cap {
             unsafe { xplm_sys::XPLMSetLineCap(self.restored_cap as _) };
+        }
+        if self.stencil != self.restored_stencil {
+            // One re-issue covers both directions, because `(0, 0)` is the SDK's own spelling of
+            // "not testing": it undoes a selection this surface made and puts back one it
+            // cleared.
+            unsafe {
+                xplm_sys::XPLMUseStencilMask(
+                    u32::from(self.restored_stencil.bits),
+                    u32::from(self.restored_stencil.mask),
+                )
+            };
         }
     }
 }

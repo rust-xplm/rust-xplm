@@ -45,7 +45,9 @@
 //! Nothing reaches X-Plane until a `perform` runs, which is the whole design: a verb that
 //! applied as it went would let an unapplied operation act on whatever drew next.
 
-use super::context::{ClipTarget, Drawing, GraphicsContext, Phase, Rotated, Rotation, Unrotated};
+use super::context::{
+    ClipTarget, Drawing, GraphicsContext, Phase, Rotated, Rotation, StencilSelection, Unrotated,
+};
 use super::LineCap;
 use crate::geometry::{Point, Rect};
 use std::marker::PhantomData;
@@ -146,6 +148,10 @@ pub struct GraphicsTransform<'p, R: Rotation = Unrotated, P: Phase = Drawing> {
     /// The cap in force on the surface this scope came from. The surface is on loan, so it
     /// cannot change meanwhile; the scope's own surface starts and ends here.
     line_cap: LineCap,
+    /// The mask selection in force on that same surface, inherited for the same reason and by
+    /// the same mechanism: `XPLMUseStencilMask` is state with no stack, and a scope that
+    /// changes it has to leave it as it found it.
+    stencil: StencilSelection,
     _loan: PhantomData<&'p mut SurfaceLoan>,
     /// Ties the markers to the type; see `GraphicsContext`'s field of the same name.
     _markers: PhantomData<(R, P)>,
@@ -154,12 +160,13 @@ pub struct GraphicsTransform<'p, R: Rotation = Unrotated, P: Phase = Drawing> {
 }
 
 impl<'p, R: Rotation, P: Phase> GraphicsTransform<'p, R, P> {
-    /// Starts an empty scope on a surface drawing with `line_cap`. Only
-    /// [`GraphicsContext::transform`] may.
-    pub(crate) fn new(line_cap: LineCap) -> Self {
+    /// Starts an empty scope on a surface with the unstacked state `line_cap` and `stencil`.
+    /// Only [`GraphicsContext::transform`] may.
+    pub(crate) fn new(line_cap: LineCap, stencil: StencilSelection) -> Self {
         GraphicsTransform {
             ops: Vec::new(),
             line_cap,
+            stencil,
             _loan: PhantomData,
             _markers: PhantomData,
             _not_send: PhantomData,
@@ -277,11 +284,12 @@ impl<'p, R: Rotation, P: Phase> GraphicsTransform<'p, R, P> {
     where
         F: FnOnce(&mut GraphicsContext<'_, R, P>) -> T,
     {
-        // Reverse declaration order is the release order: the surface drops first, so a cap
-        // the closure changed is written back inside the scope that changed it, and the pops
-        // come after - unwinding included.
-        let mut surface = GraphicsContext::scoped(self.line_cap);
+        // Reverse declaration order is the release order, which is also the reverse of what the
+        // scope did: the surface drops first, so a cap or a mask selection the closure changed is
+        // written back while the pushed state is still in force, and the pops come after -
+        // unwinding included.
         let _stack = ScissorAndTransformStack::arm(&self.ops);
+        let mut surface = GraphicsContext::scoped(self.line_cap, self.stencil);
         for op in &self.ops {
             op.apply();
         }
@@ -294,6 +302,7 @@ impl<'p, R: Rotation, P: Phase> GraphicsTransform<'p, R, P> {
         GraphicsTransform {
             ops: self.ops,
             line_cap: self.line_cap,
+            stencil: self.stencil,
             _loan: PhantomData,
             _markers: PhantomData,
             _not_send: PhantomData,

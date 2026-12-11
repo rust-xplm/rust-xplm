@@ -112,6 +112,53 @@ fn case_f32() -> Rect<f32> {
     Rect::from_left_top_right_bottom(20.0, 220.0, 220.0, 20.0)
 }
 
+/// The stencil bit the dial's round face is recorded into. One bit is one mask, and the buffer
+/// has eight of them; this panel needs the one.
+const FACE_BIT: u8 = 0b0000_0001;
+
+/// The dial's round face, as the octagon a stencil mask is recorded from: a scissor clips to a
+/// rectangle and this instrument's shape is not one. The eight vertices are a 96-pixel radius at
+/// 45 degree steps, with `FRAC_1_SQRT_2` the cos and sin of that step - no trigonometry needed at
+/// the call.
+fn face() -> [Vertex; 8] {
+    const RADIUS: f32 = 96.0;
+    const DIAGONAL: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    [
+        Vertex {
+            x: 120.0 + RADIUS,
+            y: 120.0,
+        },
+        Vertex {
+            x: 120.0 + RADIUS * DIAGONAL,
+            y: 120.0 + RADIUS * DIAGONAL,
+        },
+        Vertex {
+            x: 120.0,
+            y: 120.0 + RADIUS,
+        },
+        Vertex {
+            x: 120.0 - RADIUS * DIAGONAL,
+            y: 120.0 + RADIUS * DIAGONAL,
+        },
+        Vertex {
+            x: 120.0 - RADIUS,
+            y: 120.0,
+        },
+        Vertex {
+            x: 120.0 - RADIUS * DIAGONAL,
+            y: 120.0 - RADIUS * DIAGONAL,
+        },
+        Vertex {
+            x: 120.0,
+            y: 120.0 - RADIUS,
+        },
+        Vertex {
+            x: 120.0 + RADIUS * DIAGONAL,
+            y: 120.0 - RADIUS * DIAGONAL,
+        },
+    ]
+}
+
 /// Builds the device's font at start-up: faces read from disk here, because that is where
 /// disk I/O belongs and because nothing in `Font` needs a drawing surface to be asked for.
 fn load_font() -> Result<Rc<Font>, Error> {
@@ -321,9 +368,20 @@ impl Attitude {
         }
         g.line_loop(Color::rgba(0.5, 0.55, 0.6, 1.0), Some(2.0), &frame);
 
+        // The face recorded into that bit first, on the unrotated surface, because the dial does
+        // not turn with the needle. The color is irrelevant here - color writing is off while a
+        // mask is being painted - and the shape is what marks the bit. Once per frame, because
+        // X-Plane promises a window's masks are cleared at the end of a callback and says nothing
+        // a panel could rely on across frames, and one octagon is cheaper than that assumption.
+        g.setup_stencil_mask(FACE_BIT, FACE_BIT, |stencil| {
+            stencil.polygon(Color::WHITE, &face());
+        });
+
         // Clipped instrument: everything the closure draws is cut to the case, and the clip
-        // is gone when the scope ends.
+        // is gone when the scope ends. Two clips, because they cut different things: the
+        // scissor is the case's rectangle and the mask is the round face inside it.
         g.transform().scissor_intersect(case()).perform(|clipped| {
+            clipped.use_stencil_mask(FACE_BIT, FACE_BIT);
             // Half sky, half ground: two quads, and the horizon between them.
             let sky = [
                 Vertex { x: 20.0, y: 120.0 },
@@ -351,6 +409,12 @@ impl Attitude {
         let centre = Point::from_xy(120.0, 120.0);
         if let Ok(scope) = g.transform().rotate(centre, pitch) {
             scope.perform(|rotated| {
+                // The same face, selected from inside the rotation. A rotated surface has no clip
+                // verbs - a rotated rectangle is meaningless - but a recorded mask clips just
+                // fine, and X-Plane's list of calls a rotation forbids does not name the stencil.
+                // Nothing here is cut, since the needle is well inside the dial: it is the same
+                // rule for everything painted on it.
+                rotated.use_stencil_mask(FACE_BIT, FACE_BIT);
                 // Round caps: a butt cap on a stubby needle reads as a broken instrument.
                 rotated.set_line_cap(LineCap::Round);
                 let needle = [
