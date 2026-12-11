@@ -83,8 +83,11 @@
     feature = "xplm440",
     doc = "
 On an `xplm440` build there is a third answer, \
-[`PanelGraphics`](crate::avionics::PanelGraphics): the same hooks and the same delegate, \
-drawing through the 4.4 panel-graphics toolkit instead of the OpenGL bridge."
+[`PanelGraphics`](crate::avionics::PanelGraphics): a screen drawn through the 4.4 \
+panel-graphics toolkit rather than the OpenGL bridge, and therefore a different pair of \
+draw hooks - [`PanelDraw`](crate::avionics::PanelDraw) and \
+[`BuiltinPanelDraw`](crate::avionics::BuiltinPanelDraw), which are handed a \
+[`GraphicsContext`](crate::panel::GraphicsContext) to paint into."
 )]
 //!
 //! # Drawing and input around a built-in device
@@ -202,7 +205,9 @@ mod panel_graphics;
 #[cfg(feature = "xplm440")]
 pub use browser::{Browser, BrowserCreateOptions, BrowserDelegate, BrowserLoad};
 #[cfg(feature = "xplm440")]
-pub use panel_graphics::PanelGraphics;
+pub use panel_graphics::{
+    BuiltinPanelDelegate, BuiltinPanelDraw, PanelDelegate, PanelDraw, PanelGraphics,
+};
 
 /// Sealing for the marker traits: the marker sets below are exhaustive, so what a
 /// handle does on drop and which methods it has cannot be extended from outside
@@ -612,8 +617,11 @@ impl<T: 'static> AvionicsDelegate for T {}
 #[derive(Debug, Copy, Clone, Default)]
 pub struct NoDelegate;
 
-/// The two passes in which a plugin may draw around a *built-in* device's rendering,
-/// as registered by [`Avionics::customize_gl`].
+/// The two passes in which a plugin may draw around a *built-in* device's rendering, as
+/// registered by [`Avionics::customize_gl`] - i.e. these are the **OpenGL-content** hooks.
+/// From 4.4 on, a customization registered by `Avionics::customize_panel_graphics` is
+/// called through `BuiltinPanelDraw` instead, so which trait a delegate implements says
+/// which renderer its screen has.
 ///
 /// Both hooks run with the device's drawing context current and in the device's 2-D
 /// drawing coordinates, so the whole screen is yours to paint. The rest of that
@@ -828,7 +836,10 @@ pub trait BuiltinDelegate: BuiltinDraw + DeviceInput {}
 
 impl<T: BuiltinDraw + DeviceInput> BuiltinDelegate for T {}
 
-/// The screen and bezel of a device this plugin created, and therefore draws itself.
+/// The screen and bezel of a device this plugin created, and therefore draws itself -
+/// i.e. these are the **OpenGL-content** hooks, as registered by [`Avionics::create_gl`].
+/// From 4.4 on, a device created by `Avionics::create_panel_graphics` is drawn through
+/// `PanelDraw` instead, whose hooks are handed a `panel::GraphicsContext` to paint into.
 ///
 /// Both hooks run with the device's drawing context current and in the device's 2-D
 /// drawing coordinates. X-Plane does **not** clear the screen between calls: that lets a
@@ -970,9 +981,10 @@ impl Default for DeviceGeometry {
 pub struct ScreenCreateOptions {
     /// The device's screen and bezel sizes.
     pub geometry: DeviceGeometry,
-    /// `false`: X-Plane asks for [`ScreenDraw::screen_draw`] every frame. `true`: only
-    /// after [`Avionics::needs_drawing`], which then becomes the only way this device's
-    /// screen ever refreshes.
+    /// `false`: X-Plane asks for the device's screen-draw hook
+    /// ([`ScreenDraw::screen_draw`], or `PanelDraw::panel_draw` from 4.4 on) every frame.
+    /// `true`: only after [`Avionics::needs_drawing`], which then becomes the only way this
+    /// device's screen ever refreshes.
     pub draw_on_demand: bool,
     /// Whether this plugin or X-Plane decides the screen's brightness. See
     /// [`BrightnessControl`]; there is no third answer.
@@ -1102,7 +1114,9 @@ pub enum Error {
 ///   set, plus [`BuiltinDraw`] and [`DeviceInput`] hooks X-Plane calls.
 /// * `Created, OpenGl`, and `Created, PanelGraphics` from 4.4 on - the shared set, plus
 ///   [`Avionics::device_id`]/[`Avionics::device_name`], [`Avionics::needs_drawing`] and
-///   [`ScreenDraw`]/[`DeviceInput`] hooks.
+///   drawing plus input hooks: `ScreenDraw`/`DeviceInput` for an OpenGL-content device,
+///   `PanelDraw`/`DeviceInput` for a panel-graphics one, whose draw hooks are handed a
+///   `panel::GraphicsContext` instead of an OpenGL context.
 /// * `Created, Browser` from 4.4 on - the shared set, plus `device_id`/`device_name` and the
 ///   page methods (`set_url`, `refresh`, `inject_script`, `add_js_function`), and no drawing
 ///   and no input: the web view has both.
@@ -1994,8 +2008,8 @@ pub(super) fn create_params<D: ScreenDrawDelegate>(
         deviceID: device_id.as_ptr(),
         deviceName: device_name.as_ptr(),
         refcon,
-        // The OpenGL bridge, i.e. `create_gl`'s renderer; `create_panel_graphics` overwrites
-        // this one field, and no other part of the struct changes between them.
+        // The OpenGL bridge, i.e. `create_gl`'s renderer; `panel_create_params` fills its
+        // own.
         #[cfg(feature = "xplm440")]
         contentType: xplm_sys::xplm_WindowContentTypeOpenGL as _,
         #[cfg(feature = "xplm440")]
@@ -2103,9 +2117,7 @@ pub(super) fn customize_params<D: BuiltinDelegate>(
         screenCursorCallback: Some(screen_cursor_hook::<D>),
         keyboardCallback: Some(keyboard_hook::<D>),
         refcon,
-        // The OpenGL bridge, i.e. the API the drawing in these hooks goes through:
-        // `customize_gl`'s renderer, overwritten in one field by
-        // `customize_panel_graphics`.
+        // The OpenGL bridge, i.e. `customize_gl`'s renderer.
         #[cfg(feature = "xplm440")]
         contentType: xplm_sys::xplm_WindowContentTypeOpenGL as _,
     }

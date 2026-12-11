@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+* Added `xplm::panel` (requires `xplm440`): X-Plane's 4.4 panel-graphics toolkit as a
+  drawing surface that cannot be held wrongly. `GraphicsContext` is the surface and carries
+  every command on it - the 13 vector primitives (lines, line strips, line loops, polygons
+  and quad strips, in their plain, per-vertex-color and stippled forms, with a line width
+  spelled `Option<f32>` instead of X-Plane's two entry points). `GraphicsTransform` is a
+  scoped change to the state that surface draws with, and it draws nothing itself: the
+  translate, scale, rotate and clip verbs record, and `perform` pushes, replays in recorded
+  order, runs a closure and pops - so a `NaN` offset or a zero scale factor is refused where
+  it was written, a scope never performed issues no call, and a panicking closure still
+  leaves both SDK stacks balanced. Neither type has a public constructor, which is the
+  enforcement: X-Plane issues the only surfaces there are and lends one to a draw hook, so
+  painting from a flight loop or after the plugin stops does not compile, and the header's
+  rotation rule - no routine needing an axis-aligned rectangle while a rotation is in
+  effect - is a marker rather than a check, because `rotate` yields a `Rotated` scope in
+  which the clip commands are not part of the type. Also here: `Color` (wrapping the
+  thread-safe `XPLMMakeColor`, with ABGR named constants and `to_rgba_bytes` for buffers
+  wanting R,G,B,A order), `Vertex` and `VertexColor` layout-asserted against the SDK's
+  structs, the `Rotation`/`Phase`/`ClipTarget` markers, `TransformError`, and the line-cap
+  pair - there is no line-cap getter, so `line_cap()` answers from the documented callback
+  default and a scope that changes the cap leaves it as it found it.
+* Split avionics' draw hooks by content type, so a panel-graphics device can never be handed
+  an OpenGL callback (breaking, on the unreleased 4.4 surface). `ScreenDraw` and
+  `BuiltinDraw` are now documented as what they always were - the OpenGL-content hooks - and
+  the panel-graphics pair is new: `PanelDraw` (`panel_draw`, `panel_bezel_draw`,
+  `brightness`) for a device this plugin created, and `BuiltinPanelDraw`
+  (`panel_before_draw`, `panel_after_draw`) around a built-in one, each handed a
+  `GraphicsContext` to paint into rather than nothing, with `PanelDelegate` and
+  `BuiltinPanelDelegate` as their combination traits.
+  `Avionics::create_panel_graphics` and `Avionics::customize_panel_graphics` now take them,
+  which makes "this device draws with panel graphics" a fact about the trait a delegate
+  implements instead of an `Option` every panel hook would have to unwrap. Input is
+  untouched: X-Plane's nine pointer and keyboard slots say nothing about a screen's renderer,
+  so `DeviceInput` serves both content types from the same callbacks.
+* Added the `panel_g1000` example plugin (requires `xplm440`), which creates a device drawn
+  entirely with panel graphics - a case, a clipped horizon, a needle rotated about the
+  instrument's centre and a gradient scale - and so shows the one ordering the rotation rule
+  imposes: the clipped instrument is drawn before the needle turns, not after.
+
 * Added `Avionics::set_mapped_to_vr`, `Avionics::is_mapped_to_vr` and `Avionics::bind_to`: the
   two things 4.4 lets a device this plugin created do that it will not do for X-Plane's own
   devices. One is to put the device's popup in a VR floating window, at the sizes it was created

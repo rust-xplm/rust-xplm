@@ -24,6 +24,18 @@ extern crate xplm_sys;
 
 use std::ffi::CString;
 
+// A compile-time assertion: the build fails here rather than at a wrong pixel or a read
+// past a buffer. Declared before the modules below so they all see it, and allowed to be
+// unused because its only callers so far are in `panel`, which needs `xplm440`.
+#[allow(unused_macros)]
+macro_rules! static_assert {
+    ($cond:expr $(,)?) => {
+        const _: () = {
+            assert!($cond);
+        };
+    };
+}
+
 /// FFI utilities
 mod ffi;
 /// Path conversion
@@ -73,6 +85,10 @@ pub mod graphics;
 pub mod instance;
 /// User interface menus
 pub mod menu;
+/// Panel graphics: 2-D drawing for avionics screens and instrument panels
+#[cfg(feature = "xplm440")]
+#[deny(unsafe_op_in_unsafe_fn)]
+pub mod panel;
 /// Plugin creation and management
 pub mod plugin;
 /// Scenery object loading and library access

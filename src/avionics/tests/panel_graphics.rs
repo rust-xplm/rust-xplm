@@ -45,6 +45,90 @@
 //! gated by the same feature.
 
 use super::*;
+use crate::panel::{GraphicsContext, Unrotated};
+
+/// The panel-graphics answer of [`Recorder`]: the same two passes and the same scripted
+/// `BeforeDraw`, plus what the handed-in surface reported on every event. `line_cap` is a
+/// question only a panel-graphics hook can ask, so recording it proves the hook had one.
+#[derive(Default)]
+struct PanelRecorder {
+    name: &'static str,
+    answer: BeforeDraw,
+}
+
+impl BuiltinPanelDraw for PanelRecorder {
+    fn panel_before_draw(
+        &mut self,
+        device: DeviceId,
+        g: &mut GraphicsContext<'_, Unrotated>,
+    ) -> BeforeDraw {
+        record(&DRAW_EVENTS).push(format!(
+            "{}:before:{device:?}:{:?}",
+            self.name,
+            g.line_cap()
+        ));
+        self.answer
+    }
+
+    fn panel_after_draw(&mut self, device: DeviceId, g: &mut GraphicsContext<'_, Unrotated>) {
+        record(&DRAW_EVENTS).push(format!("{}:after:{device:?}:{:?}", self.name, g.line_cap()));
+    }
+}
+
+impl DeviceInput for PanelRecorder {}
+
+/// The panel-graphics answer of [`Listener`].
+#[derive(Default)]
+struct PanelListener {
+    name: &'static str,
+}
+
+impl PanelDraw for PanelListener {
+    fn panel_draw(&mut self, g: &mut GraphicsContext<'_, Unrotated>) {
+        record(&DRAW_EVENTS).push(format!("{}:panel_screen:{:?}", self.name, g.line_cap()));
+    }
+
+    fn panel_bezel_draw(&mut self, g: &mut GraphicsContext<'_, Unrotated>, ambient: [f32; 3]) {
+        record(&DRAW_EVENTS).push(format!(
+            "{}:panel_bezel:{}/{}/{}:{:?}",
+            self.name,
+            ambient[0],
+            ambient[1],
+            ambient[2],
+            g.line_cap()
+        ));
+    }
+
+    fn brightness(&mut self, input: &BrightnessInput) -> f32 {
+        record(&DRAW_EVENTS).push(format!(
+            "{}:brightness:{}/{}/{}",
+            self.name, input.rheo, input.ambient, input.bus_volts_ratio
+        ));
+        0.75
+    }
+}
+
+// The shared input hook set: a content marker must not change what the pointer reaches.
+impl DeviceInput for PanelListener {
+    fn screen_mouse(&mut self, event: MouseEvent) -> EventDisposition {
+        record(&INPUT_EVENTS).push(format!(
+            "{}:screen_mouse:{:?}@{}",
+            self.name,
+            event.action(),
+            at(event.position())
+        ));
+        EventDisposition::Propagate
+    }
+}
+
+/// A panel-graphics delegate that overrides nothing, so the trait defaults are what a test
+/// sees.
+#[derive(Default)]
+struct BlankPanelCanvas;
+
+impl PanelDraw for BlankPanelCanvas {}
+
+impl DeviceInput for BlankPanelCanvas {}
 
 /// Customizes `device` through the panel-graphics constructor, with the stubs scripted
 /// to accept the registration.
@@ -59,9 +143,7 @@ fn panel_customized(
             draw_before: true,
             draw_after: true,
         },
-        // The same delegate `customize_with` registers, so the only difference left to
-        // assert on is the constructor that was called.
-        Recorder {
+        PanelRecorder {
             name,
             answer: BeforeDraw::default(),
         },
@@ -76,14 +158,8 @@ fn panel_created(
     name: &'static str,
 ) -> Avionics<Created, PanelGraphics> {
     *record(&SCRIPT_HANDLE) = Some(fake_handle() as usize);
-    Avionics::create_panel_graphics(
-        &options,
-        Listener {
-            name,
-            ..Listener::default()
-        },
-    )
-    .expect("stubbed panel-graphics creation should be accepted")
+    Avionics::create_panel_graphics(&options, PanelListener { name })
+        .expect("stubbed panel-graphics creation should be accepted")
 }
 
 /// The pair this unit keeps promising: the two non-browser contents differ in the
@@ -220,8 +296,9 @@ fn a_panel_graphics_device_is_created_from_the_shared_options() {
     unsafe { screen(refcon) };
     assert_eq!(
         *record(&DRAW_EVENTS),
-        vec!["probe:screen".to_string()],
-        "screen_draw must reach the delegate this constructor named"
+        vec!["probe:panel_screen:Butt".to_string()],
+        "the panel hook must reach the delegate this constructor named, with a surface in \
+         hand: `Butt` is a question only a `GraphicsContext` can answer"
     );
 
     record(&DRAW_EVENTS).clear();
@@ -305,7 +382,7 @@ fn a_panel_graphics_device_id_is_checked_like_any_other() {
     reset();
 
     let refused =
-        Avionics::create_panel_graphics(&create_options("com.example my.gauge"), BlankCanvas);
+        Avionics::create_panel_graphics(&create_options("com.example my.gauge"), BlankPanelCanvas);
     // The reason string is shared with what `check_device_id` promises.
     const WHITESPACE: &str = "must not contain whitespace";
     let refused = refused.expect_err("a whitespace id must be refused");
@@ -321,7 +398,7 @@ fn a_panel_graphics_device_id_is_checked_like_any_other() {
 
     *record(&SCRIPT_HANDLE) = None; // the null refusal
     let refused =
-        Avionics::create_panel_graphics(&create_options("com.example.refused"), BlankCanvas);
+        Avionics::create_panel_graphics(&create_options("com.example.refused"), BlankPanelCanvas);
     assert!(
         matches!(refused, Err(Error::CreateFailed)),
         "a null from the creation call is X-Plane refusing the device"

@@ -91,3 +91,8 @@ crate-type = ["cdylib"]
 name = "avionics_browser"
 crate-type = ["cdylib"]
 required-features = ["xplm440"]
+
+[[example]]
+name = "panel_g1000"
+crate-type = ["cdylib"]
+required-features = ["xplm440"]
