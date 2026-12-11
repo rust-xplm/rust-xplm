@@ -49,7 +49,7 @@
 //! `xplm440` condition the parent used to spell out on every item.
 
 use super::*;
-use crate::panel::{panel_drawing, GraphicsContext, Unrotated};
+use crate::panel::{panel_drawing, GraphicsContext, TouchHandler, TouchRegistration, Unrotated};
 
 /// A screen this plugin draws through the 4.4 panel-graphics toolkit.
 ///
@@ -238,6 +238,7 @@ impl Avionics<SimCustomized, PanelGraphics> {
             identity: options.device,
             created_on: SameThread::capture(),
             js_functions: Vec::new(),
+            touch: RefCell::new(None),
             _content: PhantomData,
         })
     }
@@ -327,8 +328,89 @@ impl Avionics<Created, PanelGraphics> {
             },
             created_on: SameThread::capture(),
             js_functions: Vec::new(),
+            touch: RefCell::new(None),
             _content: PhantomData,
         })
+    }
+}
+
+// ---- Touch handlers --------------------------------------------------
+
+// One impl block for both provenances that can draw a panel-graphics screen. The bound is written
+// the other way round from the constructors above - `PanelGraphics` fixed, provenance open - so the
+// pair is documented once, and `ContentOf` does the narrowing: it has no `SimOwned` combination for
+// panel graphics, and no other content type, so the two handles this applies to are exactly the two
+// whose draw hooks are handed a surface a zone can be declared on.
+impl<O: Ownership> Avionics<O, PanelGraphics>
+where
+    PanelGraphics: ContentOf<O>,
+{
+    /// Routes this device's touch events to `handler`, replacing any handler it had.
+    ///
+    /// Only zones
+    /// declared as [`TouchZoneKind::Identifier`](crate::panel::TouchZoneKind::Identifier)
+    /// arrive - a [`Command`](crate::panel::TouchZoneKind::Command) zone is fired by X-Plane
+    /// itself and a [`Nothing`](crate::panel::TouchZoneKind::Nothing) zone fires nothing - and only
+    /// for the frames that declared them, so a handler whose zones have all stopped being declared
+    /// simply stops being called.
+    ///
+    /// X-Plane marks the registration thread-safe and the callback not: every call to `handler` is
+    /// on the main thread, so it is free to call anything a callback may normally call. It should
+    /// not need to ask where anything is, because [`TouchEvent`](crate::panel::TouchEvent)'s
+    /// coordinates are already those of the frame that declared the zone it fired for.
+    ///
+    /// This crate owns the closure from the call onwards: it lives in the handle, and is released
+    /// when a handler replaces it, when [`Avionics::clear_touch_handler`] takes it back, or when the
+    /// device is released - in every case after X-Plane has been told to stop calling it. A handler
+    /// is therefore a property of the device, like the delegate is, and not something the plugin has
+    /// to keep a handle on.
+    ///
+    /// A handler that needs to reach the device it lives in holds a [`std::rc::Weak`] to it: an
+    /// [`std::rc::Rc`] back would keep the handle alive forever. Reaching for the device from inside
+    /// an event is allowed, including replacing or clearing the very handler running - the
+    /// registration is reference counted, so a closure is alive for the length of its own call
+    /// whatever it asks of the handle.
+    ///
+    /// ```rust
+    /// # use xplm::avionics::{Avionics, Created, PanelGraphics};
+    /// # use xplm::panel::TouchEvent;
+    /// # fn wire_up(device: &Avionics<Created, PanelGraphics>) {
+    /// device.set_touch_handler(|event: TouchEvent| {
+    ///     // One handler, every zone on this device, told apart by the number each was declared
+    ///     // with - and `x`/`y` already in the space the button was drawn in.
+    ///     match event.identifier {
+    ///         1 => println!("knob dragged to {} by {}", event.x, event.dx),
+    ///         2 => println!("page button {:?}", event.action),
+    ///         _ => {}
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// // A device whose screen is drawn with OpenGL has no zones to route, so a handle for one has
+    /// // nothing to set: X-Plane's window equivalent needs a panel-graphics window, which this
+    /// // crate's `window` module does not make yet.
+    /// fn _opengl_device_has_no_touch_handler(
+    ///     device: &xplm::avionics::Avionics<xplm::avionics::Created, xplm::avionics::OpenGl>,
+    /// ) {
+    ///     device.set_touch_handler(|_event| {});
+    /// }
+    /// ```
+    pub fn set_touch_handler<H: TouchHandler>(&self, handler: H) {
+        let (registration, refcon) = TouchRegistration::boxed(handler);
+        self.register_touch(registration, refcon);
+    }
+
+    /// Stops routing this device's touch events anywhere, and releases the handler it had.
+    ///
+    /// The device keeps working: zones of every kind are still declared and still answer whether
+    /// they are held, so a plugin that wants only the pressed state can clear the handler and keep
+    /// the zones. Nothing is asked of X-Plane when there is no handler to take back, which is what
+    /// makes this safe to call without tracking whether one was set - and what `Drop` relies on for
+    /// the many devices that never had one.
+    pub fn clear_touch_handler(&self) {
+        self.unregister_touch();
     }
 }
 

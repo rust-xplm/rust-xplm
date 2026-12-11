@@ -45,6 +45,7 @@
 //! below are process-wide, so every stub-touching test holds `serialized()`.
 
 use super::*;
+use crate::command::Command;
 use crate::geometry::{Point, Rect, Size};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::num::NonZeroU32;
@@ -116,6 +117,7 @@ fn reset() {
     *record(&FONTS) = FontStubs::empty();
     *record(&ATLASES) = AtlasStubs::empty();
     *record(&STENCIL) = StencilStubs::empty();
+    *record(&TOUCH) = TouchStubs::empty();
 }
 
 /// Records that a symbol was called, by name.
@@ -1388,11 +1390,111 @@ pub unsafe extern "C" fn XPLMClearStencilMask() {
     saw("XPLMClearStencilMask");
 }
 
+// ---- The touch family ---------------------------------------------------
+
+/// What the touch entry points saw, and the answer `XPLMAccumulateTouchZone` gives back.
+#[derive(Default)]
+struct TouchStubs {
+    /// Every zone declared, in call order.
+    zones: Vec<SeenZone>,
+    /// The name of every `XPLMFindCommand` lookup, in order, so a test can see which command a
+    /// zone was built from.
+    lookups: Vec<String>,
+    /// What `XPLMAccumulateTouchZone` answers: the pressed state a frame is drawn from.
+    held: c_int,
+}
+
+impl TouchStubs {
+    const fn empty() -> Self {
+        TouchStubs {
+            zones: Vec::new(),
+            lookups: Vec::new(),
+            held: 0,
+        }
+    }
+}
+
+/// One zone, as the spec reached the call.
+///
+/// `command` is the pointer X-Plane was handed, as a `usize`, so a test can compare it with a
+/// `Command`'s own id without a reference having to outlive the call.
+#[derive(Debug, Clone, PartialEq)]
+struct SeenZone {
+    struct_size: c_int,
+    kind: c_int,
+    command: usize,
+    identifier: c_int,
+    /// `(left, top, right, bottom)` - the order the spec spells, which is not the order this
+    /// crate's `Rect` accessor yields, and swapping two of them is the bug this records.
+    edges: (c_int, c_int, c_int, c_int),
+}
+
+static TOUCH: Mutex<TouchStubs> = Mutex::new(TouchStubs::empty());
+/// Handles handed out for looked-up commands, so two commands are two different references.
+static NEXT_COMMAND: AtomicUsize = AtomicUsize::new(0xC000);
+
+/// The zones as declared, in call order.
+fn zones() -> Vec<SeenZone> {
+    record(&TOUCH).zones.clone()
+}
+
+/// Scripts `XPLMAccumulateTouchZone`'s answer, i.e. whether the next zone is being held.
+fn script_held(held: bool) {
+    record(&TOUCH).held = c_int::from(held);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMAccumulateTouchZone(
+    spec: *mut xplm_sys::XPLMTouchZoneSpec_t,
+) -> c_int {
+    saw("XPLMAccumulateTouchZone");
+    if spec.is_null() {
+        // A null here is the crate's bug, not a case to script; record nothing rather than panic
+        // inside an `extern "C"` function, which takes the whole test binary with it.
+        return 0;
+    }
+    let spec = unsafe { &*spec };
+    let seen = SeenZone {
+        struct_size: spec.structSize,
+        kind: spec.type_,
+        command: spec.command as usize,
+        identifier: spec.identifier,
+        edges: (spec.left, spec.top, spec.right, spec.bottom),
+    };
+    // Two short acquisitions rather than one guard held across both: every test here is already
+    // inside `serialized()`, and a stub that could deadlock on itself would be a worse fixture
+    // than one that reads the script twice.
+    let held = record(&TOUCH).held;
+    record(&TOUCH).zones.push(seen);
+    held
+}
+
+/// A distinct non-null reference per name, which is what X-Plane's own contract is: a name that
+/// exists has one command, and the same name has the same one.
+#[no_mangle]
+pub unsafe extern "C" fn XPLMFindCommand(name: *const c_char) -> *mut c_void {
+    let text = if name.is_null() {
+        "(null)".to_string()
+    } else {
+        unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    record(&TOUCH).lookups.push(text);
+    NEXT_COMMAND.fetch_add(1, Ordering::Relaxed) as *mut c_void
+}
+
 // ---- Fixtures ---------------------------------------------------------
 
 /// A root surface: what one callback's worth of painting starts from.
 fn root() -> GraphicsContext<'static, Unrotated, Drawing> {
     GraphicsContext::root()
+}
+
+/// The rectangle standing in for a button, for the tests that are about a zone's payload and not
+/// about where the zone is. A function because `Rect`'s constructor is not `const`.
+fn zone() -> Rect<i32> {
+    Rect::from_left_top_right_bottom(10, 40, 60, 5)
 }
 
 const QUAD: [Vertex; 4] = [
@@ -4074,5 +4176,189 @@ fn every_surface_instantiation_has_the_layout_a_phase_change_needs() {
     assert_eq!(
         std::mem::align_of::<GraphicsContext<'_, Rotated, MaskSetup>>(),
         root.1
+    );
+}
+
+// ---- Touch zones --------------------------------------------------------
+
+/// The struct is the one thing this family sends, so every rule about it is visible here: the size
+/// X-Plane checks, the numbering of the response type, and the four edges in the order the spec
+/// spells them rather than the order this crate's `Rect` accessor does.
+#[test]
+fn a_zone_arrives_as_the_struct_x_plane_reads() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    let held = surface.accumulate_touch_zone(TouchZone {
+        kind: TouchZoneKind::Nothing,
+        rect: Rect::from_left_top_right_bottom(120, 40, 180, 10),
+    });
+
+    assert!(
+        !held,
+        "nothing is scripted, so the honest answer is that nobody is holding it"
+    );
+    let seen = zones();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].struct_size,
+        std::mem::size_of::<xplm_sys::XPLMTouchZoneSpec_t>() as c_int,
+        "\"structSize ... is checked; a size X-Plane does not recognise is an error and is \
+         reported\", so it has to be the size of exactly what was filled in"
+    );
+    assert_eq!(
+        seen[0].kind,
+        xplm_sys::xplm_TouchZone_Nothing as c_int,
+        "the response type arrives as X-Plane's own number for it"
+    );
+    assert_eq!(
+        seen[0].edges,
+        (120, 40, 180, 10),
+        "left, top, right and bottom reach the spec in the spec's order"
+    );
+}
+
+/// The two payload fields are each documented as belonging to exactly one type, so the flat struct
+/// this crate builds gets the values that makes irrelevant for the two kinds that do not use them.
+#[test]
+fn each_kind_of_zone_carries_the_payload_its_own_type_uses() {
+    let _guard = serialized();
+    reset();
+    let command = Command::find("sim/custom/touch_a").expect("the stub answers every name");
+
+    let mut surface = root();
+    surface.accumulate_touch_zone(TouchZone {
+        kind: TouchZoneKind::Nothing,
+        rect: zone(),
+    });
+    surface.accumulate_touch_zone(TouchZone {
+        kind: TouchZoneKind::Command(command.id()),
+        rect: zone(),
+    });
+    surface.accumulate_touch_zone(TouchZone {
+        kind: TouchZoneKind::Identifier(7),
+        rect: zone(),
+    });
+
+    let seen = zones();
+    assert_eq!(
+        seen.iter()
+            .map(|zone| (zone.kind, zone.command, zone.identifier))
+            .collect::<Vec<_>>(),
+        vec![
+            (xplm_sys::xplm_TouchZone_Nothing as c_int, 0, 0),
+            (
+                xplm_sys::xplm_TouchZone_Command as c_int,
+                command.id().as_ptr() as usize,
+                0
+            ),
+            (xplm_sys::xplm_TouchZone_Identifier as c_int, 0, 7),
+        ],
+        "each type gets exactly the payload its own documentation says it reads - and a null \
+         command and a zero identifier for the fields its type ignores"
+    );
+}
+
+/// A zone built from one command must not be the same pointer as one built from another: the
+/// `Copy` of a spec that forgot which command it came from would fire the wrong thing silently.
+#[test]
+fn a_zone_carries_the_command_the_lookup_answered() {
+    let _guard = serialized();
+    reset();
+    let first = Command::find("sim/custom/touch_a").expect("the stub answers every name");
+    let second = Command::find("sim/custom/touch_b").expect("the stub answers every name");
+    assert_ne!(first.id(), second.id());
+
+    let mut surface = root();
+    surface.accumulate_touch_zone(TouchZone {
+        kind: TouchZoneKind::Command(second.id()),
+        rect: zone(),
+    });
+    surface.accumulate_touch_zone(TouchZone {
+        kind: TouchZoneKind::Command(first.id()),
+        rect: zone(),
+    });
+
+    assert_eq!(
+        zones().iter().map(|zone| zone.command).collect::<Vec<_>>(),
+        vec![second.id().as_ptr() as usize, first.id().as_ptr() as usize],
+        "each zone carries the reference it was built from, in the order they were declared"
+    );
+}
+
+/// A zone rides the transform: the rectangle it is declared with is handed over untouched, and the
+/// call sits inside the pushed state that moves it. Doing the arithmetic here instead would apply
+/// the transform twice, which is what the entry point warns against by name.
+#[test]
+fn a_zone_declared_in_a_scope_is_handed_the_untouched_rectangle() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface
+        .transform()
+        .translate(30.0, -10.0)
+        .expect("finite offset")
+        .perform(|moved| {
+            moved.accumulate_touch_zone(TouchZone {
+                kind: TouchZoneKind::Identifier(1),
+                rect: Rect::from_left_top_right_bottom(10, 20, 30, 5),
+            });
+        });
+
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMTransformPush",
+            "XPLMTransformTranslate",
+            "XPLMAccumulateTouchZone",
+            "XPLMTransformPop",
+        ],
+        "the zone is declared with the scope's transform in force, so X-Plane is the one that \
+         moves it"
+    );
+    assert_eq!(
+        zones()[0].edges,
+        (10, 20, 30, 5),
+        "the rectangle arrives as it was drawn with, un-offset"
+    );
+}
+
+/// The answer is the pressed state, and it is the only way a panel gets one: ask, then paint the
+/// button dark.
+#[test]
+fn the_answer_says_whether_the_zone_is_being_held() {
+    let _guard = serialized();
+    reset();
+    script_held(true);
+
+    let mut surface = root();
+    let held = surface.accumulate_touch_zone(TouchZone {
+        kind: TouchZoneKind::Nothing,
+        rect: zone(),
+    });
+
+    assert!(held, "a zone X-Plane says is held is held");
+}
+
+/// An inverted rectangle is passed through, as it is for the clip set: X-Plane says nothing about
+/// one, so this crate has no rule of its own to add - and a zone nobody can press is the harmless
+/// reading of a mistake that cannot be detected from here.
+#[test]
+fn an_inverted_zone_is_passed_through() {
+    let _guard = serialized();
+    reset();
+
+    let mut surface = root();
+    surface.accumulate_touch_zone(TouchZone {
+        kind: TouchZoneKind::Nothing,
+        rect: Rect::from_left_top_right_bottom(80, 10, 20, 60),
+    });
+
+    assert_eq!(
+        zones()[0].edges,
+        (80, 10, 20, 60),
+        "left is greater than right and bottom greater than top, and both arrive as written"
     );
 }

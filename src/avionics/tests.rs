@@ -64,6 +64,11 @@ mod panel_graphics;
 // their stubs live next to them.
 #[cfg(feature = "xplm440")]
 mod vr_and_binding;
+// A device's touch handler, with the one stub it needs: the pair that crosses a closure into
+// X-Plane as a function pointer is worth its own file for the same reason the content types have
+// one.
+#[cfg(feature = "xplm440")]
+mod touch;
 
 // ---- FFI stubs -------------------------------------------------------
 // Definitions for the XPLM symbols the module references, so the test binary links;
@@ -399,6 +404,8 @@ fn reset() {
     browser::clear_recorded();
     #[cfg(feature = "xplm440")]
     vr_and_binding::clear_recorded();
+    #[cfg(feature = "xplm440")]
+    touch::clear_recorded();
     SCRIPT_BOUND.store(0, Ordering::SeqCst);
     SCRIPT_POPUP_VISIBLE.store(0, Ordering::SeqCst);
     SCRIPT_POPPED_OUT.store(0, Ordering::SeqCst);

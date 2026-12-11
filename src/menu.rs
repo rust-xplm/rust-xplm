@@ -542,7 +542,7 @@ impl CommandItem {
             let index = xplm_sys::XPLMAppendMenuItemWithCommand(
                 parent_id,
                 name_c.as_ptr(),
-                self.command.id(),
+                self.command.id().as_ptr(),
             );
             // Ensure item is not checkable
             xplm_sys::XPLMCheckMenuItem(parent_id, index, xplm_sys::xplm_Menu_NoCheck as c_int);

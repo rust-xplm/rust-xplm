@@ -270,6 +270,7 @@ impl Avionics<Created, Browser> {
             },
             created_on: SameThread::capture(),
             js_functions: Vec::new(),
+            touch: RefCell::new(None),
             _content: PhantomData,
         })
     }

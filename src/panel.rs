@@ -121,6 +121,11 @@
 //! thread: they answer from [`Plugin::start`](crate::plugin::Plugin::start) like `Window::new`
 //! does, and a handle carries the same `internal::SameThread` guard the crate's other handles
 //! do.
+//!
+//! A [`TouchZone`](crate::panel::TouchZone) and its handler split the rule in two: registering
+//! the handler is thread-safe, so it can be done while the device is being wired up from anywhere,
+//! and every call to it is main-thread and inside the coordinate space of the frame that declared
+//! the zone it fires for.
 
 use std::mem;
 use std::os::raw::c_int;
@@ -131,6 +136,7 @@ mod fonts;
 mod primitives;
 mod stencil;
 mod texture_source;
+mod touch;
 mod transform;
 
 pub use atlas::{
@@ -142,7 +148,14 @@ pub use context::{
 };
 pub use fonts::{CharSet, Font, FontMetrics, Justification, TextDrawParams};
 pub use texture_source::TextureSource;
+pub use touch::{MouseButton, TouchEvent, TouchHandler, TouchZone, TouchZoneKind};
 pub use transform::{GraphicsTransform, TransformError};
+
+// The two pieces a device handle needs to register a touch handler: the boxed closure's address
+// is the `refcon`, and the trampoline is the callback X-Plane is given. They live here with the
+// event they decode, and only `avionics` reaches them - which is the only thing that can own a
+// panel-graphics screen today.
+pub(crate) use touch::{touch_event_hook, TouchRegistration};
 
 /// Sealing for the marker traits: the state sets are exhaustive, so nothing outside this
 /// crate can widen which commands a surface has.

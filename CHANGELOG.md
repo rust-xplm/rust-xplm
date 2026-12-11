@@ -124,6 +124,49 @@
   reports at its own boundary, because `panel_draw` answers `()` and a `?` inside it has
   nowhere to go.
 
+* Changed the `command` module to hold and hand out its command references as
+  `command::CommandRef` - a public alias for `NonNull<c_void>` - rather than a raw `XPLMCommandRef`,
+  and added `OwnedCommand::id` next to it. Breaking for a plugin that called `Command::id` and
+  passed the result straight to X-Plane: it now takes `.as_ptr()`, and it cannot be null - the sort
+  of change this cycle spends a major version on. A null was X-Plane's "no command of that name",
+  and nothing in the type said so, which left every call in the module - and every caller of `id()`
+  - holding a pointer whose one check had already been forgotten. `XPLMCreateCommand` now refuses a
+  null answer as the new `CommandCreateError::CreateFailed`, since a type that cannot store one has
+  to answer for it somehow and `unwrap` in a simulator is not an answer; the two types that keep a
+  reference only to unregister against it moved with them. A reference outlives the handle that
+  found or made it, which is exactly what lets one be a panel touch zone's payload with no borrow
+  and no lifetime - and why `OwnedCommand::id` is worth having: a plugin's own command is a zone
+  target like any other, and no longer needs to be looked up by name to be fired.
+* Added `xplm::panel::TouchZone`, `TouchZoneKind`, `TouchEvent`, `MouseButton`,
+  `TouchHandler` and `GraphicsContext::accumulate_touch_zone`, with
+  `Avionics::set_touch_handler` and `Avionics::clear_touch_handler` (requires `xplm440`): the
+  regions of a panel that answer to a click. A zone is declared during a draw callback with the
+  same rectangle the button it covers was drawn with - X-Plane puts it through the transform, and
+  runs it back the other way, so a handler receives the numbers the drawing used and neither side
+  needs the device's geometry - and the call answers whether the zone is being held, which is the
+  only way a panel gets a pressed state. Both rules X-Plane states about zones are marker facts
+  rather than checks: the call is on the enumerated list of calls a rotation forbids ("an
+  axis-aligned rectangle cannot describe a rotated graphic"), and a zone is per-frame interaction
+  rather than drawing, so the method needs a `Drawing` surface and a rotated scope has no zones at
+  all. `TouchZoneKind` is an enum because the spec's two payload fields are each documented as
+  belonging to exactly one response type, which makes the flat shape's four wrong combinations -
+  and a later reader treating an ignored field as meaningful - untypable. The command a zone fires
+  is a `CommandRef` rather than a borrow of something, because X-Plane keeps a command for the life
+  of the simulator: drop the `Command` that found it, or unregister every handler from it, and
+  the handle is inert rather than gone. A handler is registered on the device and lives in the
+  device, which is why setting one takes `&self` like every other setter here: the boxed closure
+  sits at one address, X-Plane is handed the new one before the old one is released, and a device
+  being dropped unregisters before it is destroyed - so no slot the simulator could still hold is
+  ever aimed at memory this crate freed. The registration is reference counted, and counted again
+  for the length of each call, which is what makes it sound for a handler to clear or replace
+  itself from inside the event it is handling. A status or button number outside what X-Plane names
+  delivers no event rather than the nearest variant, as every other callback here already does.
+  The pair exists only on the two handles whose draw hooks are handed a panel-graphics surface:
+  `XPLMWindowSetTouchEventHandler` is the window equivalent, and this crate creates its windows as
+  OpenGL content, so nothing a window of ours draws could produce a zone to deliver - that half
+  waits on a panel-graphics window. `panel_g1000` puts a button in its bottom margin, darkens it
+  from the answer, and has its handler fire the plugin's own command rather than reach back for
+  the device the handler lives in.
 * Added `Avionics::set_mapped_to_vr`, `Avionics::is_mapped_to_vr` and `Avionics::bind_to`: the
   two things 4.4 lets a device this plugin created do that it will not do for X-Plane's own
   devices. One is to put the device's popup in a VR floating window, at the sizes it was created

@@ -152,8 +152,9 @@ fn panel_customized(
 }
 
 /// Creates a panel-graphics device with `options`, with the stubs scripted to accept
-/// it.
-fn panel_created(
+/// it. Visible to the sibling touch module, which needs a device to own a handler and has no
+/// opinion about how it was drawn.
+pub(super) fn panel_created(
     options: ScreenCreateOptions,
     name: &'static str,
 ) -> Avionics<Created, PanelGraphics> {

@@ -183,6 +183,10 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::mem;
 use std::os::raw::{c_char, c_int, c_void};
+// Only a touch handler needs the cell: the setter takes `&self`, like every other setter here,
+// and what changes is the pointer X-Plane holds.
+#[cfg(feature = "xplm440")]
+use std::cell::RefCell;
 // Only the 4.4 object binding needs these two: it shares the loaded object with the plugin by
 // reference count, and the object type it counts is `scenery`'s.
 #[cfg(feature = "xplm440")]
@@ -190,6 +194,8 @@ use std::rc::Rc;
 
 use crate::geometry::{Point, Rect, Size};
 use crate::internal::SameThread;
+#[cfg(feature = "xplm440")]
+use crate::panel::{touch_event_hook, TouchRegistration};
 #[cfg(feature = "xplm440")]
 use crate::scenery::Object;
 use crate::window::{Cursor, KeyEvent, MouseAction, MouseEvent, ScrollEvent};
@@ -1158,6 +1164,19 @@ pub struct Avionics<O: Ownership, C: ContentOf<O>> {
     // every entry is boxed on its own; all this says is that the handle owns the list.
     #[cfg(feature = "xplm440")]
     js_functions: browser::JsRegistrations,
+    /// This device's touch handler, if it has one, at the address the registration names.
+    ///
+    /// Owned by the handle rather than by the delegate because setting a handler takes `&self`,
+    /// like every other setter here: a plugin holds a device in an `Rc`, and `&mut` would ask it
+    /// to make the handle unique just to wire up input - and a cell is what `&self` leaves, since
+    /// the state that changes is the pointer X-Plane holds. The `Rc` keeps the closure at one
+    /// address for as long as X-Plane holds that address, so moving the handle is not a
+    /// use-after-free, and it is what keeps a handler alive for the length of its own call.
+    ///
+    /// Only a panel-graphics screen can accumulate a zone for a handler to fire on, so every other
+    /// handle leaves this empty and issues no calls for it.
+    #[cfg(feature = "xplm440")]
+    touch: RefCell<Option<Rc<TouchRegistration>>>,
     _content: PhantomData<fn() -> C>,
 }
 
@@ -1345,6 +1364,41 @@ too.
                 bottom as c_int,
             )
         };
+    }
+
+    /// Registers `registration` as this device's touch handler, and keeps it in the handle's place.
+    ///
+    /// The handler it replaces is released only after X-Plane has been given the new one, since the
+    /// simulator could be entering it - and if it is, the count the hook holds for the length of the
+    /// call is what keeps it alive, which is the case of a handler that replaces itself.
+    #[cfg(feature = "xplm440")]
+    fn register_touch(&self, registration: Rc<TouchRegistration>, refcon: *mut c_void) {
+        // The slot is borrowed for the swap alone and never across the SDK call or the callback, so
+        // a handler that registers a new one from inside a touch event finds it free.
+        let previous = self.touch.borrow_mut().replace(registration);
+        unsafe {
+            xplm_sys::XPLMAvionicsSetTouchEventHandler(self.handle, Some(touch_event_hook), refcon)
+        };
+        drop(previous);
+    }
+
+    /// Takes this device's touch handler back and tells X-Plane to call nothing, if there was one.
+    ///
+    /// Nothing is done when there is none, so clearing twice costs no call - and neither does
+    /// running this from `Drop` for the many handles that never had a handler. The closure
+    /// outlives the unregistration, for the same reason `register_touch` orders its two halves -
+    /// and for the same reason the registration is refcounted: this may be the call made from
+    /// inside the handler it is taking back.
+    #[cfg(feature = "xplm440")]
+    fn unregister_touch(&self) {
+        let previous = self.touch.borrow_mut().take();
+        let Some(previous) = previous else {
+            return;
+        };
+        unsafe {
+            xplm_sys::XPLMAvionicsSetTouchEventHandler(self.handle, None, std::ptr::null_mut())
+        };
+        drop(previous);
     }
 
     /// The raw SDK handle.
@@ -1678,6 +1732,8 @@ impl Avionics<SimOwned, SimContent> {
             created_on: SameThread::capture(),
             #[cfg(feature = "xplm440")]
             js_functions: Vec::new(),
+            #[cfg(feature = "xplm440")]
+            touch: RefCell::new(None),
             _content: PhantomData,
         })
     }
@@ -1797,6 +1853,8 @@ in every other respect.\n"
             created_on: SameThread::capture(),
             #[cfg(feature = "xplm440")]
             js_functions: Vec::new(),
+            #[cfg(feature = "xplm440")]
+            touch: RefCell::new(None),
             _content: PhantomData,
         })
     }
@@ -1925,6 +1983,8 @@ and the callbacks are unchanged.\n"
             created_on: SameThread::capture(),
             #[cfg(feature = "xplm440")]
             js_functions: Vec::new(),
+            #[cfg(feature = "xplm440")]
+            touch: RefCell::new(None),
             _content: PhantomData,
         })
     }
@@ -2449,6 +2509,11 @@ impl<O: Ownership, C: ContentOf<O>> Drop for Avionics<O, C> {
         if let Some(call) = O::RELEASE_CALL {
             self.created_on.assert_same(call);
         }
+        // A touch handler is a function pointer X-Plane holds with no part of the SDK's own
+        // ownership in it, so the registration is taken back first: the handle's reference would
+        // otherwise go while the device still named it.
+        #[cfg(feature = "xplm440")]
+        self.unregister_touch();
         unsafe { O::release(self.handle) };
     }
 }

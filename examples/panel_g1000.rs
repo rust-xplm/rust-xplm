@@ -17,14 +17,15 @@ use std::rc::Rc;
 use xplm::avionics::{
     Avionics, Created, DeviceGeometry, DeviceInput, PanelDraw, PanelGraphics, ScreenCreateOptions,
 };
-use xplm::command::{CommandHandler, OwnedCommand};
+use xplm::command::{Command, CommandHandler, OwnedCommand};
 use xplm::geometry::{Point, Rect, Size};
 use xplm::panel::{
     CharSet, Color, Error, Font, GraphicsContext, ImageIndex, ImagePlacement, Justification,
     LineCap, TextDrawParams, TextureAtlas, TextureAtlasBaked, TextureSource, TextureVertex,
-    Unrotated, Vertex, VertexColor,
+    TouchEvent, TouchZone, TouchZoneKind, Unrotated, Vertex, VertexColor,
 };
 use xplm::plugin::{Plugin, PluginInfo};
+use xplm::window::MouseAction;
 use xplm::{debugln, xplane_plugin};
 
 /// The id this device is registered under.
@@ -47,6 +48,11 @@ const FACES: &[&str] = &[
     "/System/Library/Fonts/Supplemental/Arial.ttf",
 ];
 
+/// The identifier this device's one touch zone is declared with and dispatched on. A panel with
+/// more than a handful of zones numbers them and matches in its handler; one zone still does the
+/// same, because the number is how X-Plane tells a handler which zone fired.
+const NUDGE_ZONE: i32 = 1;
+
 /// The advisory line, long enough to need the wrap and the measurement below it.
 const ADVISORY: &str = "ATTITUDE AND HEADING ADVISORY - CROSS CHECK THE STANDBY INSTRUMENTS";
 
@@ -61,6 +67,21 @@ fn inset() -> (Rect<f32>, Rect<i32>) {
     (
         Rect::from_left_top_right_bottom(24.0, 104.0, 104.0, 24.0),
         Rect::from_left_top_right_bottom(24, 104, 104, 24),
+    )
+}
+
+/// The nudge button in the bottom margin, in the two shapes this needs: the `Rect<i32>` a touch
+/// zone is declared with and the four vertices the box itself is painted from. One pair of numbers
+/// for both is the point - the zone rides the transform exactly like the drawing under it.
+fn nudge_button() -> (Rect<i32>, [Vertex; 4]) {
+    (
+        Rect::from_left_top_right_bottom(186, 18, 220, 2),
+        [
+            Vertex { x: 186.0, y: 2.0 },
+            Vertex { x: 220.0, y: 2.0 },
+            Vertex { x: 220.0, y: 18.0 },
+            Vertex { x: 186.0, y: 18.0 },
+        ],
     )
 }
 
@@ -500,6 +521,26 @@ impl Attitude {
         g.lines_gradient(Some(3.0), &scale);
 
         self.draw_labels(g)?;
+
+        // The interactive half, last so nothing painted after it can cover the button. Asking the
+        // zone whether it is held is the only way a panel learns about a press, and the answer
+        // decides which of two colors the box gets. The rectangle is the one the box is painted
+        // from, untransformed: X-Plane puts it through whatever transform is in force, so
+        // offsetting it here would move the target away from the thing it covers.
+        let (rect, button) = nudge_button();
+        let held = g.accumulate_touch_zone(TouchZone {
+            kind: TouchZoneKind::Identifier(NUDGE_ZONE),
+            rect,
+        });
+        g.polygon(
+            if held {
+                Color::rgba(1.0, 0.75, 0.0, 1.0)
+            } else {
+                Color::rgba(0.28, 0.22, 0.05, 1.0)
+            },
+            &button,
+        );
+        g.line_loop(Color::rgba(0.5, 0.55, 0.6, 1.0), Some(1.0), &button);
         Ok(())
     }
 
@@ -666,6 +707,25 @@ impl Plugin for PanelPlugin {
             Ok(command) => Some(command),
         };
 
+        // One handler for the device, matching on the number its zone was declared with. It fires
+        // the plugin's own command rather than reaching for the device: the handler *lives* in the
+        // handle, so a reference back to it there would keep the device alive forever, and the
+        // command's handler is where asking for a repaint already happens.
+        match Command::find(COMMAND) {
+            Err(error) => debugln!("[panel_g1000] no command to fire from the button: {error}"),
+            Ok(mut nudge) => device.set_touch_handler(move |event: TouchEvent| {
+                // X-Plane reports Down, Drag and Up for one gesture, in the coordinates the zone
+                // was declared in. A nudge is a click, so only the first of them moves anything.
+                if event.identifier == NUDGE_ZONE {
+                    if matches!(event.action, MouseAction::Down) {
+                        nudge.trigger();
+                    }
+                } else {
+                    debugln!("[panel_g1000] touch event for zone {}", event.identifier);
+                }
+            }),
+        }
+
         Ok(PanelPlugin {
             _device: device,
             _command: command,
@@ -678,8 +738,8 @@ impl Plugin for PanelPlugin {
             signature: String::from("org.samcrow.xplm.examples.panel_g1000"),
             description: String::from(
                 "Draws a cockpit device with the 4.4 panel-graphics toolkit - clipped, \
-                 rotated, gradient-filled, labelled and textured, with its font and atlas \
-                 built at start-up - without touching OpenGL",
+                 rotated, gradient-filled, labelled, textured and pressable, with its font and \
+                 atlas built at start-up - without touching OpenGL",
             ),
         }
     }
