@@ -270,7 +270,7 @@ impl<'p, R: Rotation, P: Phase> GraphicsContext<'p, R, P> {
     /// The cap lines drawn through this surface end with.
     ///
     /// There is no line-cap getter, so the answer is what this crate asked for. A surface
-    /// starts at [`LineCap::Butt`], the header's value at the start of a callback.
+    /// starts at [`LineCap::Butt`], the value X-Plane gives at the start of a callback.
     pub fn line_cap(&self) -> LineCap {
         self.line_cap
     }

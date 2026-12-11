@@ -650,7 +650,7 @@ pub trait BuiltinDraw: AvionicsDelegate {
 
     /// Called after X-Plane has drawn the device, to draw on top of it.
     ///
-    /// The SDK's callback returns an `int` in this pass too, but the header documents
+    /// The SDK's callback returns an `int` in this pass too, but X-Plane documents
     /// that value as ignored, so this returns nothing rather than implying a choice
     /// X-Plane does not read.
     fn after_draw(&mut self, _device: DeviceId) {}
@@ -1995,7 +1995,7 @@ const MAX_DEVICE_ID_BYTES: usize = 64;
 
 /// Checks a created device's id string against what X-Plane requires of it.
 ///
-/// The header states the rules and enforces none: it copies whatever it is given, and an
+/// X-Plane states the rules and enforces none: it copies whatever it is given, and an
 /// id that cannot match an object's `ATTR_cockpit_device` leaves the plugin holding a
 /// device no cockpit can show - a black screen rather than an error. So the rules are
 /// checked here instead, and the reason says which one failed.

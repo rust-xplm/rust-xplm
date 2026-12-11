@@ -81,7 +81,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
     /// rectangle is a `Rect<i32>` because the entry point behind this takes four `int`s, where
     /// the atlas draw-ins take four `float`s.
     ///
-    /// A rotation does not take this command away: the header's list of calls that need an
+    /// A rotation does not take this command away: X-Plane's list of calls that need an
     /// axis-aligned rectangle - scissors, touch zones, `draw_calls`, the SVT and map draw-ins -
     /// does not include the texture sources, so a radar page can be drawn from a `Rotated`
     /// surface.
@@ -133,7 +133,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
 }
 
 // The variants' discriminants come from the SDK's constants, so what is worth pinning is those
-// constants against the numbers the header writes beside them: a header change here would move
-// every draw to the other pilot's display, and nothing at run time could tell them apart.
+// constants against the numbers X-Plane writes beside them: a renumbering would move every
+// draw to the other pilot's display, and nothing at run time could tell them apart.
 static_assert!(xplm_sys::xplm_Texture_WeatherRadar1 as i32 == 0);
 static_assert!(xplm_sys::xplm_Texture_WeatherRadar2 as i32 == 1);

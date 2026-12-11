@@ -46,9 +46,8 @@
 //! This covers the SDK's "basic wrapper" path: play an in-memory PCM16 buffer
 //! on one of X-Plane's [`AudioBus`](crate::sound::AudioBus)es, position it in
 //! 3-D, adjust its volume, pitch, fade distances and directional cone, and stop
-//! it — all without linking to FMOD. The native FMOD access points in this
-//! header are not usable through the generated bindings and are intentionally
-//! out of scope.
+//! it — all without linking to FMOD. The SDK's native FMOD access points are not
+//! usable through the generated bindings and are intentionally out of scope.
 //!
 //! Playback is started with
 //! [`SoundChannel::play`](crate::sound::SoundChannel::play), which returns an
@@ -670,11 +669,10 @@ mod tests {
         drop(ch1);
         assert_eq!(STOP_CALLS.load(Ordering::SeqCst), stops_before + 1);
 
-        // The SDK still delivers ch1's completion after the stop (per the
-        // header, the callback fires even for stopped sounds): the
-        // self-owned slot keeps the state valid across the handle's drop,
-        // the user callback runs exactly once, and the slot is reclaimed by
-        // the delivery (X-Plane promises at most one call per sound).
+        // The SDK still delivers ch1's completion after the stop (X-Plane fires the
+        // callback even for stopped sounds): the self-owned slot keeps the state valid
+        // across the handle's drop, the user callback runs exactly once, and the slot is
+        // reclaimed by the delivery (X-Plane promises at most one call per sound).
         let cb1 = cb1.expect("completion callback registered with the stub");
         unsafe { cb1(refcon1 as *mut c_void, 0) };
         assert_eq!(calls.load(Ordering::SeqCst), 1);

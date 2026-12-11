@@ -115,7 +115,7 @@
 //! # Call-site and threading
 //!
 //! Everything here is "main thread, in callbacks" except
-//! [`Color::rgba`](crate::panel::Color::rgba), which the header marks thread-safe. Nothing
+//! [`Color::rgba`](crate::panel::Color::rgba), which X-Plane marks thread-safe. Nothing
 //! else is `Send` or `Sync`. For the calls that create or measure - fonts and atlases, what they
 //! are made of and what they measure - "in callbacks" is X-Plane's way of saying the main
 //! thread: they answer from [`Plugin::start`](crate::plugin::Plugin::start) like `Window::new`
@@ -179,7 +179,7 @@ pub enum Error {
     /// and stops there.
     #[error("{call} failed")]
     Failed {
-        /// The SDK call that failed, as it is spelled in the header.
+        /// The SDK call that failed, as X-Plane spells it.
         call: &'static str,
     },
 
@@ -265,7 +265,7 @@ impl Default for Color {
 impl Color {
     /// Packs four components, each 0.0 to 1.0, into a color.
     ///
-    /// `XPLMMakeColor`, which the header marks **thread-safe** - the only call here that
+    /// `XPLMMakeColor`, which X-Plane marks **thread-safe** - the only call here that
     /// is. X-Plane clamps what is outside 0.0..=1.0, `NaN` included, so this always
     /// answers a color.
     pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {

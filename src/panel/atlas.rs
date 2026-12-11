@@ -111,7 +111,7 @@ impl AtlasState for Baked {}
 /// "from which one", which is the part worth knowing.
 pub type ImageIndex = u32;
 
-/// The header's addressing of an image set - `index + y * inCellsX + x`, cells numbered
+/// X-Plane's addressing of an image set - `index + y * inCellsX + x`, cells numbered
 /// row-major from the first cell the set command answered - as one function instead of
 /// arithmetic every caller re-types.
 ///
@@ -247,8 +247,8 @@ impl TextureAtlas<Unbaked> {
     /// # Errors
     ///
     /// [`Error::Failed`] naming `XPLMCreateTextureAtlas` if X-Plane answers a null handle.
-    /// Neither the call nor its header documents one or gives a reason, so nothing further is
-    /// known than that there is no atlas.
+    /// X-Plane documents neither the failure nor a reason for one, so nothing further is known
+    /// than that there is no atlas.
     // `Default` is what clippy asks a no-argument `new` for, and a creator that can fail
     // cannot have one.
     #[allow(clippy::new_without_default)]
@@ -484,7 +484,7 @@ fn positive(value: NonZeroU32, argument: &'static str) -> Result<c_int, Error> {
 }
 
 /// An image index X-Plane answered: its documented `-1` is "the image could not be loaded",
-/// and any other negative is that same failure in a form the header did not predict.
+/// and any other negative is that same failure in a form X-Plane did not predict.
 fn indexed(answer: c_int) -> Result<ImageIndex, Error> {
     u32::try_from(answer).map_err(|_| Error::ImageLoadFailed)
 }
@@ -499,7 +499,7 @@ fn pixels(answer: c_int) -> Option<NonZeroU32> {
 ///
 /// Every index a plugin legitimately holds came from an `add_*`, and those are non-negative
 /// `int`s X-Plane itself answered, so this only changes the value for an index that was
-/// arithmetic gone past the end of a sheet - which the header defines nothing about, asking as
+/// arithmetic gone past the end of a sheet - which X-Plane defines nothing about, asking as
 /// it does for "an index that one of the add routines returned to you". Sent as `-1`, such an
 /// index arrives as the value X-Plane already reads as "no image", which is what it means; sent
 /// as a cast, it would arrive as some other negative and look like a different bug.
@@ -540,8 +540,8 @@ pub struct ImagePlacement {
     /// centre is a pivot of half its size.
     pub pivot_in_image: Point<f32>,
     /// Scale about the pivot, `1.0` on each axis being native resolution. This is not
-    /// [`GraphicsTransform::scale`](crate::panel::GraphicsTransform::scale), whose header
-    /// forbids a zero factor: the entry point behind this one states no range, so nothing here
+    /// [`GraphicsTransform::scale`](crate::panel::GraphicsTransform::scale), where a zero
+    /// factor is refused: the entry point behind this one states no range, so nothing here
     /// does either.
     pub scale: Size<f32>,
     /// Clockwise turn in degrees, about the pivot.
@@ -564,7 +564,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
     /// Draws one image at its native resolution, with its top-left corner at `top_left` and
     /// extending rightward and downward from there.
     ///
-    /// `tint` is multiplied into the texture, so [`Color::WHITE`] - the identity the header
+    /// `tint` is multiplied into the texture, so [`Color::WHITE`] - the identity X-Plane
     /// names - leaves the image exactly as the file made it, and anything else dims it.
     ///
     /// The atlas is counted rather than borrowed because anything that draws with it has to
@@ -719,8 +719,8 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
     /// [`GraphicsContext::draw_texture_mesh`]. Coordinates outside 0.0..=1.0 are not clamped -
     /// they sample whatever image shares the sheet next door - so keep them in range.
     ///
-    /// `mesh` must be at least three vertices, which a debug build asserts: the header states
-    /// the minimum and X-Plane defines no answer below it, the same shape as
+    /// `mesh` must be at least three vertices, which a debug build asserts: X-Plane states the
+    /// minimum and defines no answer below it, the same shape as
     /// [`GraphicsContext::lines`]'s even count.
     pub fn draw_image_mesh(
         &mut self,

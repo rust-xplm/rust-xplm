@@ -113,7 +113,7 @@ impl ContentOf<Created> for Browser {
 pub trait BrowserLoad: AvionicsDelegate {
     /// The page's main frame finished loading.
     ///
-    /// This is **not** a success guarantee: the header is explicit that a page rendering an
+    /// This is **not** a success guarantee: X-Plane is explicit that a page rendering an
     /// HTTP error response - a server's 404 page, for instance - "finishes" here too.
     /// [`BrowserLoad::page_failed`] is the authoritative signal that a navigation failed. A
     /// page that needs its own HTTP status has to report it from JavaScript, through one of
@@ -175,8 +175,8 @@ impl Avionics<Created, Browser> {
     /// [`Avionics::needs_drawing`]: the screen is not ours to repaint.
     ///
     /// `options.url`, if given, is applied immediately after creation. There is no URL field
-    /// in the creation struct, and none is needed: the header says `set_url` is safe to call
-    /// before the web view has initialised, because X-Plane queues the load. A device
+    /// in the creation struct, and none is needed: X-Plane says `set_url` is safe to call
+    /// before the web view has initialised, because it queues the load. A device
     /// created with no url shows nothing until a later [`Avionics::set_url`].
     ///
     /// ```no_run
@@ -503,12 +503,12 @@ unsafe fn optional_text<'a>(pointer: *const c_char) -> Option<Cow<'a, str>> {
 
 /// Hands a browser function's answer to X-Plane, which is the only way to return one.
 ///
-/// The header is explicit: a browser callback must return what `XPLMReturnString` gave it,
+/// X-Plane is explicit: a browser callback must return what `XPLMReturnString` gave it,
 /// and any other pointer - a literal, a static buffer, a string of ours still in our own
 /// memory - is reported to the plugin's error callback and to Log.txt, dropped, and resolved
 /// to `null`. X-Plane copies the bytes here, so `answer` may be a local. This is the crate's
 /// only call to `XPLMReturnString`, and it stays private: outside a callback whose return
-/// value is a string, the header says calling it is fatal.
+/// value is a string, X-Plane says calling it is fatal.
 fn return_json(answer: Option<&str>) -> *const c_char {
     // `None` is a page that gets `null`, and so is anything that cannot be a C string at
     // all: an unsendable answer is a plugin bug, and the one thing not to do with a plugin

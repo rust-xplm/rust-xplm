@@ -89,7 +89,7 @@ pub enum CharSet {
 
 /// Where a drawn string sits relative to the position it was given.
 ///
-/// This is `XPLMJustification_t`, and the header states the rule completely: the position a
+/// This is `XPLMJustification_t`, and X-Plane states the rule completely: the position a
 /// draw takes "is the baseline of the text at the anchor point determined by justification".
 /// The anchor is horizontal; `y` is the baseline for all three.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -157,10 +157,10 @@ impl Font {
     ///
     /// # Errors
     ///
-    /// [`Error::Failed`] naming `XPLMCreateFont` if X-Plane answers a null handle. Neither
-    /// the call nor its header documents one or gives a reason, so nothing further is known
-    /// than that there is no font; keeping the null would move the failure into every call
-    /// that later passes it to X-Plane.
+    /// [`Error::Failed`] naming `XPLMCreateFont` if X-Plane answers a null handle. X-Plane
+    /// documents neither the failure nor a reason for one, so nothing further is known than
+    /// that there is no font; keeping the null would move the failure into every call that
+    /// later passes it to X-Plane.
     pub fn new(charset: CharSet) -> Result<Self, Error> {
         let created_on = SameThread::capture();
         let handle = unsafe { xplm_sys::XPLMCreateFont(charset as c_int) };
@@ -181,7 +181,7 @@ impl Font {
     /// # Errors
     ///
     /// [`Error::InvalidString`] if the path contains an interior NUL - a path that cannot
-    /// reach X-Plane at all, which the header's bare 1/0 answer could not tell apart from a
+    /// reach X-Plane at all, which the call's bare 1/0 answer could not tell apart from a
     /// file X-Plane would not load. [`Error::FaceLoadFailed`] if X-Plane declined the file;
     /// the reason goes to the plugin's error callback and Log.txt, so it is not repeated.
     ///
@@ -241,7 +241,7 @@ impl Font {
 
     /// How many lines `text` occupies when word-wrapped to `width` pixels at `size`.
     ///
-    /// `width` is a float because the header's is; the wrap box on
+    /// `width` is a float because `XPLMFontGetLineCount` takes one; the wrap box on
     /// [`GraphicsContext::draw_text_wrapped`] is an int. That asymmetry is X-Plane's.
     ///
     /// # Errors
@@ -260,7 +260,7 @@ impl Font {
     /// How many characters from the beginning of `text` fit in `width` pixels at `size`,
     /// measured left to right.
     ///
-    /// The header answers a character count and X-Plane is handed bytes, so for the ASCII
+    /// X-Plane answers a character count and is handed bytes, so for the ASCII
     /// text a panel readout carries the two are the same and `text.split_at(n)` cuts where
     /// the answer says. With a multibyte UTF-8 string, check `str::is_char_boundary` before
     /// slicing.

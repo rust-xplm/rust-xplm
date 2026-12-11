@@ -130,8 +130,8 @@ fn custom_report() -> WeatherInfo {
     // those layers are empty.
 
     // `cloud_type` is the same float enum the weather datarefs use; its values are
-    // documented in X-Plane's dataref reference rather than in this header, so the
-    // example leaves the simulator's default alone and shapes the layer only.
+    // documented in X-Plane's dataref reference rather than by the weather API, so
+    // the example leaves the simulator's default alone and shapes the layer only.
     info.cloud_layers[0] = Some(CloudLayer {
         cloud_type: 0.0,
         coverage: 0.9,

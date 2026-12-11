@@ -376,7 +376,7 @@ fn the_page_callbacks_reach_the_delegate() {
         "page_finished must see the url X-Plane named"
     );
 
-    // Both shapes of the description, because the header says the pointer may be null.
+    // Both shapes of the description, because X-Plane says the pointer may be null.
     record(&BROWSER_EVENTS).clear();
     let failed = call
         .browser_error

@@ -47,8 +47,8 @@
 //! order is scalars first, the slice last.
 //!
 //! A `width` of `None` is X-Plane's default line width, `Some(w)` is `w` pixels. Nothing
-//! validates `w`: the header states no range, so `Some(0.0)` is X-Plane's answer - unlike a
-//! zero scale factor, which it does forbid and [`GraphicsTransform::scale`] refuses.
+//! validates `w`: X-Plane states no range, so `Some(0.0)` is its answer - unlike a zero
+//! scale factor, which it does forbid and [`GraphicsTransform::scale`] refuses.
 //!
 //! [`GraphicsTransform::scale`]: crate::panel::GraphicsTransform::scale
 
@@ -111,7 +111,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
 
     /// Draws a connected line strip: `v[0]` to `v[1]`, then `v[1]` to `v[2]`, and so on.
     /// The last vertex is *not* joined back to the first - that is
-    /// [`GraphicsContext::line_loop`]. The header gives this family no minimum count, so
+    /// [`GraphicsContext::line_loop`]. X-Plane gives this family no minimum count, so
     /// none is asserted about.
     pub fn line_strip(&mut self, color: Color, width: Option<f32>, v: &[Vertex]) {
         let (pointer, count) = (Vertex::as_sys(v), Vertex::count(v));
@@ -182,7 +182,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
     /// Fills a convex polygon: the vertices are the outline and the interior takes
     /// `color`.
     ///
-    /// `v.len()` must be at least 3, which is what the header asks for.
+    /// `v.len()` must be at least 3, which is what X-Plane asks for.
     pub fn polygon(&mut self, color: Color, v: &[Vertex]) {
         debug_assert!(
             v.len() >= 3,
@@ -209,7 +209,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
     /// Fills a series of connected quadrilaterals: `v[0]..v[3]` is the first, and the next
     /// shares its leading edge, so `v[2]..v[5]` is the second.
     ///
-    /// `v.len()` must be even and at least 4, both of which the header states.
+    /// `v.len()` must be even and at least 4, both of which X-Plane states.
     pub fn quadstrip(&mut self, color: Color, v: &[Vertex]) {
         debug_assert!(
             v.len() >= 4 && v.len().is_multiple_of(2),

@@ -418,7 +418,7 @@ pub fn lookup_objects(
             sink.cast::<c_void>(),
         )
     };
-    // The header guarantees the enumerator has finished by now, so `sink` is
+    // X-Plane guarantees the enumerator has finished by now, so `sink` is
     // dead and `found` may be returned by value.
     Ok(found)
 }
@@ -426,7 +426,7 @@ pub fn lookup_objects(
 /// Trampoline passed to `XPLMLookupObjects`; appends one decoded path to the
 /// vector this crate passed as the enumerator's `ref`.
 ///
-/// Borrowing a stack `Vec` like this is sound only because the header promises
+/// Borrowing a stack `Vec` like this is sound only because X-Plane promises
 /// the enumerator is fully synchronous ("all calls complete before
 /// `XPLMLookupObjects` returns"), which is also why [`lookup_objects`] can hand
 /// back a plain `Vec` with no `Drop` impl and no heap state of its own.
@@ -934,7 +934,7 @@ mod tests {
 
         let pending = record(&PENDING_ASYNC).pop().unwrap();
         let callback = pending.callback.unwrap();
-        // Deliver a null object: the header says the callback fires with NULL
+        // Deliver a null object: X-Plane says the callback fires with NULL
         // when the load failed.
         unsafe { callback(ptr::null_mut(), pending.refcon as *mut c_void) };
 

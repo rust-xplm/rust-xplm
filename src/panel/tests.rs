@@ -196,7 +196,7 @@ fn saw_args(values: &[f64]) {
 #[no_mangle]
 pub extern "C" fn XPLMMakeColor(red: f32, green: f32, blue: f32, alpha: f32) -> u32 {
     saw("XPLMMakeColor");
-    // The header's own packing and clamping: "ABGR byte order (alpha in the high byte, red
+    // X-Plane's own packing and clamping: "ABGR byte order (alpha in the high byte, red
     // in the low byte)". The named constants are written from that sentence, so a constant
     // that drifts from it fails.
     let byte = |component: f32| (component.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -1624,7 +1624,7 @@ fn a_color_is_abgr_whichever_way_it_is_made() {
     assert_eq!(
         Color::rgba(1.0, 1.0, 1.0, 1.0).as_raw(),
         Color::WHITE.as_raw(),
-        "the constants are the packing the header describes"
+        "the constants are the packing X-Plane describes"
     );
     assert_eq!(
         Color::rgba(0.0, 0.0, 0.0, 0.0).as_raw(),
@@ -1691,7 +1691,7 @@ fn butt_is_xplanes_default_not_a_read() {
     assert_eq!(surface.line_cap(), LineCap::Butt);
     assert!(
         calls().is_empty(),
-        "the answer comes from the header's documented starting value, so earning it must \
+        "the answer comes from X-Plane's documented starting value, so earning it must \
          cost nothing - there is no getter to call"
     );
 }
@@ -2037,7 +2037,7 @@ fn transform_errors_name_the_first_offending_argument() {
         assert_eq!(got.to_string(), expected, "for scale({x}, {y})");
     }
 
-    // A negative factor is not an error - the header says it mirrors the drawing - and a
+    // A negative factor is not an error - X-Plane says it mirrors the drawing - and a
     // huge finite angle is X-Plane's to normalize, not ours.
     surface
         .transform()
@@ -2244,7 +2244,7 @@ fn a_frame_lends_a_surface_and_takes_it_back() {
 }
 
 /// The scissor rectangle arrives in the SDK's parameter order, not `Rect`'s accessor order.
-/// An inverted rectangle is passed through: the header says nothing about one.
+/// An inverted rectangle is passed through: X-Plane says nothing about one.
 #[test]
 fn a_scissor_rectangle_arrives_in_the_sdks_parameter_order() {
     let _guard = serialized();
@@ -2271,7 +2271,7 @@ fn a_scissor_rectangle_arrives_in_the_sdks_parameter_order() {
         vec![40.0, 30.0, 10.0, 90.0]
             .into_iter()
             .collect::<Vec<f64>>(),
-        "an inverted rectangle is passed through unchanged, as the header leaves it"
+        "an inverted rectangle is passed through unchanged, as X-Plane leaves it"
     );
 }
 
@@ -2392,7 +2392,7 @@ fn a_declined_face_leaves_the_font_alone_so_another_path_can_be_tried() {
 
     let error = font
         .add_face("fonts/absent.ttf")
-        .expect_err("the stub answered the header's 0");
+        .expect_err("the stub answered X-Plane's 0");
     assert!(matches!(error, Error::FaceLoadFailed), "{error}");
     assert_eq!(error.to_string(), "the font would not load that face");
     assert_eq!(
@@ -2445,7 +2445,7 @@ fn metrics_are_asked_for_at_a_size_and_arrive_in_their_own_fields() {
     assert_eq!(
         fonts().metrics_struct_size,
         Some(mem::size_of::<xplm_sys::XPLMFontMetrics_t>() as c_int),
-        "the struct says its own size before X-Plane writes to it, as the header requires"
+        "the struct says its own size before the write, as X-Plane requires"
     );
     assert_eq!(
         metrics,
@@ -2914,7 +2914,7 @@ fn a_null_atlas_handle_is_a_failed_creation_with_nothing_to_release() {
                 call: "XPLMCreateTextureAtlas"
             }
         ),
-        "the message names the operation, since the header gives no reason: {error}"
+        "the message names the operation, since X-Plane gives no reason: {error}"
     );
     assert!(atlases().created.is_empty());
     assert!(
@@ -3078,7 +3078,7 @@ fn a_refused_image_is_a_failure_and_not_an_index() {
 
     assert!(
         matches!(error, Error::ImageLoadFailed),
-        "the documented -1 becomes the one failure the header describes: {error}"
+        "the documented -1 becomes the one failure X-Plane describes: {error}"
     );
     assert_eq!(
         calls(),
@@ -3207,8 +3207,8 @@ fn a_size_that_is_not_a_pixel_count_is_no_such_image() {
 }
 
 #[test]
-fn grid_cell_addresses_a_sheet_the_way_the_header_numbers_it() {
-    // The header's `index + y * inCellsX + x`, checked against a hand-written table of the whole
+fn grid_cell_addresses_a_sheet_the_way_xplane_numbers_it() {
+    // X-Plane's `index + y * inCellsX + x`, checked against a hand-written table of the whole
     // 4x3 grid rather than against the same arithmetic.
     let cells_x = nz(4);
     let table = [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11]];
@@ -3428,7 +3428,7 @@ fn each_image_draw_reaches_the_entry_point_xplane_offers() {
 }
 
 #[test]
-fn a_white_tint_is_the_identity_the_header_names() {
+fn a_white_tint_is_the_identity_xplane_names() {
     let _guard = serialized();
     reset();
 
@@ -3460,8 +3460,8 @@ fn an_index_above_a_signed_int_arrives_as_xplanes_own_no_such_image() {
     assert_eq!(
         last_image().index,
         Some(-1),
-        "an index no add handed out is outside what the header defines, so it arrives as X-Plane's \
-         own 'no image' value rather than a wrapped arbitrary one"
+        "an index no add handed out is outside what X-Plane defines, so it arrives as its own \
+         'no image' value rather than a wrapped arbitrary one"
     );
 }
 
@@ -3486,7 +3486,7 @@ fn a_texture_source_arrives_as_the_number_xplane_gives_it() {
     assert_eq!(
         drawn.iter().map(|seen| seen.subject).collect::<Vec<_>>(),
         vec![0, 1],
-        "each source reaches X-Plane as its own header number, not as a position in this list"
+        "each source reaches X-Plane as its own SDK number, not as a position in this list"
     );
     assert_eq!(
         drawn[0].scalars,
@@ -3603,7 +3603,7 @@ fn a_baked_atlas_draws_from_a_rotated_surface() {
             .copied()
             .collect::<Vec<_>>(),
         vec!["XPLMTextureAtlasDrawIn", "XPLMTextureSourceDrawIn"],
-        "neither the atlas draws nor the texture sources are on the header's list of calls that \
+        "neither the atlas draws nor the texture sources are on X-Plane's list of calls that \
          need an axis-aligned rectangle, so a rotation leaves them alone"
     );
 }

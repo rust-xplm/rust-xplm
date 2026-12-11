@@ -43,7 +43,7 @@
 //! Simple drawing routines and X-Plane coordinate conversion (wraps
 //! `XPLMGraphics.h`).
 //!
-//! The header has two halves, and they do not share a call-site rule, so which
+//! These routines have two halves, and they do not share a call-site rule, so which
 //! half a function comes from decides where it may be called:
 //!
 //! * **X-Plane coordinates** -
@@ -151,7 +151,7 @@ pub fn draw_string<S: AsRef<str>>(
 ///
 /// The SDK marks both conversions "not thread-safe: use only from the main
 /// thread, in callbacks", so call them the way the rest of this module is
-/// called. They need no OpenGL context, unlike the drawing half of this header:
+/// called. They need no OpenGL context, unlike the drawing half of this module:
 /// a flight-loop or command callback is fine.
 ///
 /// # Precision
@@ -211,7 +211,7 @@ pub fn local_to_world(local: Vector3<f64>) -> GeoPos3<f64, f64> {
 ///
 /// The SDK marks both conversions "not thread-safe: use only from the main
 /// thread, in callbacks". No OpenGL context is needed, unlike the drawing half
-/// of this header.
+/// of this module.
 ///
 /// # Precision
 ///

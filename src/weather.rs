@@ -100,7 +100,7 @@
 //! absence, not calm air.
 //!
 //! The temperature and dewpoint levels, with `xplm420`, follow the same shape by a
-//! different rule: the header treats a level as a real measurement when it is warmer
+//! different rule: X-Plane treats a level as a real measurement when it is warmer
 //! than absolute zero, so reading, `-273.15` or colder becomes `None` and writing,
 //! `None` becomes `TEMP_UNDEFINED_LAYER` (`xplm440`) - the value that
 //! tells the simulator to leave its own temperature for that level alone. A
@@ -165,7 +165,7 @@ pub const NUM_TEMPERATURE_LAYERS: usize = xplm_sys::XPLM_NUM_TEMPERATURE_LAYERS 
 ///
 /// This is a wire detail rather than something to assign: an absent layer is
 /// `None` on the Rust side, and the conversions put this value in for you. It is
-/// exported for code that inspects the C struct itself, and because the header
+/// exported for code that inspects the C struct itself, and because X-Plane
 /// accepts *any* negative speed, so a foreign report may arrive with something
 /// else in it. The same value is what an absent layer is written as; a test pins
 /// the two together.
@@ -177,7 +177,7 @@ pub const WIND_UNDEFINED_LAYER: f32 = xplm_sys::XPLM_WIND_UNDEFINED_LAYER as f32
 ///
 /// Like [`WIND_UNDEFINED_LAYER`] this is a wire detail rather than something to
 /// assign: a level with no value is `None` on the Rust side and the conversions put
-/// this in for you. The header's actual rule is a threshold, anything warmer than
+/// this in for you. X-Plane's actual rule is a threshold, anything warmer than
 /// absolute zero counts as a measurement, and it advises staying below `-273.15`
 /// itself to avoid precision trouble - which is why this is `-274` and why the read
 /// path tests the threshold rather than this value.
@@ -331,7 +331,7 @@ pub struct WeatherInfo {
 
 /// How much detail the simulator's answer about the weather at a point is built from.
 ///
-/// The C call reports this as a bool, and it is not a success code: the header says
+/// The C call reports this as a bool, and it is not a success code: X-Plane says
 /// the returned conditions are "the best data available" either way, so the two
 /// variants differ in what they rest on, not in whether they can be used.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -351,7 +351,7 @@ pub enum WeatherDetail {
 /// necessary, so the crate keeps its own copy; a test pins the two together.
 const WIND_UNDEFINED: f32 = -1.0;
 
-/// Absolute zero in Celsius. The header's rule for a temperature or dewpoint level
+/// Absolute zero in Celsius. X-Plane's rule for a temperature or dewpoint level
 /// is a threshold, not a value: warmer than this is a measurement, anything else
 /// leaves that level alone.
 #[cfg(feature = "xplm420")]
@@ -365,7 +365,7 @@ const ABSOLUTE_ZERO_C: f32 = -273.15;
 #[cfg(feature = "xplm420")]
 const TEMP_UNDEFINED: f32 = -274.0;
 
-/// Converts one temperature or dewpoint level, in either direction. The header
+/// Converts one temperature or dewpoint level, in either direction. X-Plane
 /// applies the same rules to both arrays, so both use these.
 #[cfg(feature = "xplm420")]
 fn atmosphere_level_to_sys(level: Option<f32>) -> f32 {
@@ -539,7 +539,7 @@ impl From<xplm_sys::XPLMWeatherInfo_t> for WeatherInfo {
 /// failure: both carry the best numbers the simulator has, so the detail tells you
 /// how much to trust the fine structure, not whether anything came back.
 ///
-/// Two things the header insists on: this is the **output** of the internal weather
+/// Two things X-Plane insists on: this is the **output** of the internal weather
 /// simulation, so never expect the numbers you set to come back, even at the
 /// coordinates you set them at; and it works only within the simulator's current
 /// region, not worldwide.
@@ -561,8 +561,8 @@ pub fn weather_at_location(
     longitude: f64,
     altitude_m: f64,
 ) -> (WeatherInfo, WeatherDetail) {
-    // The C struct is plain data - integers, floats and arrays of them - and the
-    // header requires structSize on the way in, so zero it and stamp the size.
+    // The C struct is plain data - integers, floats and arrays of them - and X-Plane
+    // requires structSize on the way in, so zero it and stamp the size.
     let mut raw: xplm_sys::XPLMWeatherInfo_t = unsafe { mem::zeroed() };
     raw.structSize = mem::size_of::<xplm_sys::XPLMWeatherInfo_t>() as c_int;
     let detailed =
@@ -580,7 +580,7 @@ pub fn weather_at_location(
 /// `None` when there is no such report: the simulator is not in real-weather mode,
 /// the identifier is not one it knows, or `icao` carries an interior NUL and so
 /// cannot be given to the SDK at all. And when it is `Some`, it is still not the
-/// current weather - the header warns that conditions may have evolved a long way
+/// current weather - X-Plane warns that conditions may have evolved a long way
 /// since the report was downloaded.
 ///
 /// Not for per-frame use - call it from the pre-flight-loop callback
@@ -634,7 +634,7 @@ pub struct WeatherUpdateOptions {
     ///
     /// The normal mode of the API is to set weather that applies a minute or two in
     /// the future, precisely so a mid-session change never makes the weather jump;
-    /// `update_immediately` is for the first setup, where you want it now. The header
+    /// `update_immediately` is for the first setup, where you want it now. X-Plane
     /// warns that the delay is an implementation detail, so do not lean on its length
     /// either way.
     pub update_immediately: bool,
@@ -910,7 +910,7 @@ mod tests {
     /// What the stub hands back as `out_info`, and the flag it returns.
     static GET_SCRIPT: Mutex<Option<xplm_sys::XPLMWeatherInfo_t>> = Mutex::new(None);
     static GET_RETURNS: AtomicI32 = AtomicI32::new(0);
-    /// The `structSize` the stub was given, which the header requires on reads too.
+    /// The `structSize` the stub was given, which X-Plane requires on reads too.
     static GET_STRUCT_SIZE: Mutex<Option<c_int>> = Mutex::new(None);
     static LAST_GET_WHERE: Mutex<Option<(f64, f64, f64)>> = Mutex::new(None);
 
@@ -1285,7 +1285,7 @@ mod tests {
     #[cfg(feature = "xplm420")]
     #[test]
     fn levels_are_valid_on_their_own_either_side_of_absolute_zero() {
-        // The header's rule is a threshold, and it applies to each array
+        // X-Plane's rule is a threshold, and it applies to each array
         // separately: knowing the temperature at a level says nothing about the
         // dewpoint there.
         let mut raw = xplm_sys::XPLMWeatherInfo_t::from(WeatherInfo::default());
@@ -1383,7 +1383,7 @@ mod tests {
             Some((42.36, -71.01, 9.5)),
             "latitude, longitude and altitude must reach the SDK in order"
         );
-        // The header requires structSize even on a read.
+        // X-Plane requires structSize even on a read.
         assert_eq!(
             *record(&GET_STRUCT_SIZE),
             Some(mem::size_of::<xplm_sys::XPLMWeatherInfo_t>() as c_int)
@@ -1687,7 +1687,7 @@ mod tests {
 
     #[cfg(feature = "xplm420")]
     #[test]
-    fn the_sentinels_and_defaults_match_the_header() {
+    fn the_sentinels_and_defaults_match_what_x_plane_publishes() {
         assert_eq!(WIND_UNDEFINED_LAYER, -1.0);
         // The crate's own copy, used by the write path on every rung, is the SDK's.
         assert_eq!(WIND_UNDEFINED, WIND_UNDEFINED_LAYER);
@@ -1706,7 +1706,7 @@ mod tests {
 
     #[cfg(feature = "xplm440")]
     #[test]
-    fn the_temperature_sentinel_matches_the_header() {
+    fn the_temperature_sentinel_matches_what_x_plane_publishes() {
         assert_eq!(TEMP_UNDEFINED_LAYER, -274.0);
         // The crate's own copy, used on every rung, is the SDK's.
         assert_eq!(TEMP_UNDEFINED, TEMP_UNDEFINED_LAYER);

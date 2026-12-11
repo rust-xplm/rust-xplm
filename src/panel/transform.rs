@@ -130,7 +130,7 @@ impl ScopeOp {
 ///
 /// ```compile_fail
 /// # fn frame(mut g: &mut xplm::panel::GraphicsContext<'_, xplm::panel::Unrotated>) {
-/// // After `rotate`, the clip verbs are gone from this scope: the header's forbidden pair
+/// // After `rotate`, the clip verbs are gone from this scope: X-Plane's forbidden pair
 /// // is not writable inside one, rather than merely discouraged.
 /// let scope = g
 ///     .transform()
@@ -188,7 +188,7 @@ impl<'p, R: Rotation, P: Phase> GraphicsTransform<'p, R, P> {
     }
 
     /// Scales subsequent drawing about the current origin. Negative factors are accepted
-    /// and mirror the drawing, as the header says.
+    /// and mirror the drawing, as X-Plane says.
     ///
     /// # Errors
     ///
@@ -215,7 +215,7 @@ impl<'p, R: Rotation, P: Phase> GraphicsTransform<'p, R, P> {
     ///
     /// The one operation that changes what the rest of the module can promise, so it always
     /// changes the marker *to* [`Rotated`] - and never back, since X-Plane's matrix keeps
-    /// the rotation until the scope pops it. Zero degrees counts: the header decides by the
+    /// the rotation until the scope pops it. Zero degrees counts: X-Plane decides by the
     /// call, not the angle.
     ///
     /// The gates have edges, and this is where they are: a clip recorded *before* the

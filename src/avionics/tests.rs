@@ -2331,7 +2331,7 @@ fn an_unusable_device_id_is_refused_before_the_call() {
     reset();
 
     // X-Plane accepts any string and says nothing; the consequence is a device no aircraft
-    // can show, so every rule the header states is checked here instead.
+    // can show, so every rule X-Plane states is checked here instead.
     let cases = [
         (String::new(), "must not be empty"),
         (

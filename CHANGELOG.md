@@ -2,78 +2,72 @@
 
 ## Unreleased
 
-* Added `xplm::panel` (requires `xplm440`): X-Plane's 4.4 panel-graphics toolkit as a
-  drawing surface that cannot be held wrongly. `GraphicsContext` is the surface and carries
-  every command on it - the 13 vector primitives (lines, line strips, line loops, polygons
-  and quad strips, in their plain, per-vertex-color and stippled forms, with a line width
-  spelled `Option<f32>` instead of X-Plane's two entry points). `GraphicsTransform` is a
-  scoped change to the state that surface draws with, and it draws nothing itself: the
-  translate, scale, rotate and clip verbs record, and `perform` pushes, replays in recorded
-  order, runs a closure and pops - so a `NaN` offset or a zero scale factor is refused where
-  it was written, a scope never performed issues no call, and a panicking closure still
-  leaves both SDK stacks balanced. Neither type has a public constructor, which is the
-  enforcement: X-Plane issues the only surfaces there are and lends one to a draw hook, so
-  painting from a flight loop or after the plugin stops does not compile, and the header's
-  rotation rule - no routine needing an axis-aligned rectangle while a rotation is in
-  effect - is a marker rather than a check, because `rotate` yields a `Rotated` scope in
-  which the clip commands are not part of the type. Also here: `Color` (wrapping the
-  thread-safe `XPLMMakeColor`, with ABGR named constants and `to_rgba_bytes` for buffers
-  wanting R,G,B,A order), `Vertex` and `VertexColor` layout-asserted against the SDK's
-  structs, the `Rotation`/`Phase`/`ClipTarget` markers, `TransformError`, and the line-cap
-  pair - there is no line-cap getter, so `line_cap()` answers from the documented callback
-  default and a scope that changes the cap leaves it as it found it.
-* Added `xplm::panel::Font`, with `CharSet`, `Justification`, `FontMetrics`,
-  `TextDrawParams` and the module's `Error` (requires `xplm440`): panel-graphics text, built
-  and measured without a surface and painted with one. `Font` owns the handle
-  `XPLMCreateFont` answers plus the TrueType faces added to it, released in `Drop`, and is
-  deliberately not `Clone`: nothing inside X-Plane refcounts a font handle, so a second owner
-  would be a second destroy and a set of dangling copies. `TextDrawParams` - font, color and
-  size, the three that travel together through a styled section - holds it in an `Rc` for the
-  same reason. Creation answers `Result` because an opaque handle can come back null, and
-  `add_face` because a path that cannot be encoded and a file X-Plane declined are two bugs
-  with two different fixes; a declined face leaves the font exactly as it was, which is what
-  makes the header's "try another path" advice safe to follow. `metrics`, `measure`,
-  `line_count`, `fit_forward` and `fit_reverse` take no surface, so a box can be laid out
-  before the first frame, and the counts come back as `usize` - they index the very string
-  they were measured from. The four draws are methods on the surface: plain, fixed-spacing for
-  readouts whose digits must not shift, word-wrapped, and rotated, which turns the string
-  rather than the coordinate system and so is legal from a surface that still has its clip
-  commands. They answer `Result` for one reason - a string with an interior NUL cannot reach
-  X-Plane at all, and a measurement that silently stopped at one mis-sizes the box around it.
-  The module's `Error` arrives with the four variants this half can report: `Failed { call }`
-  for a creator that answered a null handle, `InvalidString` wherever a string crosses,
-  `FaceLoadFailed`, and `TooLarge` for a wrap box that will not fit a `c_int`.
-* Added `xplm::panel::TextureAtlas`, with `Unbaked`, `Baked`, `TextureAtlasBaked`,
-  `AtlasState`, `ImageIndex`, `grid_cell`, `ImagePlacement`, `TextureVertex`, `TextureSource`
-  and two more `Error` variants (requires `xplm440`): images packed into one GPU texture, and
-  five ways to draw one of them. An atlas is either being filled or baked; X-Plane states which
-  half each routine belongs to, and defines **no return value** for a call made on the wrong
-  side of that line, so there is nothing to inspect at the call and the two halves are two types
-  instead: `TextureAtlas` takes images, `bake` consumes it and answers `TextureAtlasBaked`, and
-  a draw command accepts nothing else. The four adds are the file form, the file-set form and
-  the two raw-pixel forms, and each answers the `ImageIndex` X-Plane assigned - its documented
-  `-1` becomes `Err(ImageLoadFailed)`, so the negative half of the `c_int` stops existing here.
-  Dimensions and cell counts go the other way and are `NonZeroU32`, refused with `TooLarge`
-  rather than wrapped when they will not fit a positive `c_int`, and an added image's size comes
-  back as `Option<Size<NonZeroU32>>`: X-Plane answers nothing defined for an index it never
-  handed out, so `Option` carries that and the nonzero type carries the rest - legal before the
-  bake as well as after it, because "packing an atlas never resizes your images". `grid_cell` is
-  the header's `index + y * inCellsX + x` written once, with the arithmetic saturating rather
-  than wrapping into a plausible low index. The raw-pixel adds own a precondition of their own:
-  the entry points take a pointer and dimensions and no length, so `rgba.len()` is checked
-  against `width * height * 4` before X-Plane is given anything and a mismatch answers
-  `Err(BufferSizeMismatch)` naming the dimensions and both byte counts - a short buffer is an
-  out-of-bounds read inside the simulator rather than a rejected call, and it is the one
-  precondition here that could not be reported afterwards. The five draws - native size, filled,
+* Added `xplm::panel` (requires `xplm440`): X-Plane's 4.4 panel-graphics toolkit as a drawing
+  surface that cannot be held wrongly. `GraphicsContext` is the surface and carries every command on
+  it - the 13 vector primitives (lines, line strips, line loops, polygons and quad strips, in their
+  plain, per-vertex-color and stippled forms, with a line width spelled `Option<f32>` instead of
+  X-Plane's two entry points). `GraphicsTransform` is a scoped change to the state that surface
+  draws with, and it draws nothing itself: the translate, scale, rotate and clip verbs record, and
+  `perform` pushes, replays in recorded order, runs a closure and pops - so a `NaN` offset or a zero
+  scale factor is refused where it was written, a scope never performed issues no call, and a
+  panicking closure still leaves both SDK stacks balanced. Neither type has a public constructor,
+  which is the enforcement: X-Plane issues the only surfaces there are and lends one to a draw hook,
+  so painting from a flight loop or after the plugin stops does not compile, and X-Plane's rotation
+  rule - no routine needing an axis-aligned rectangle while a rotation is in effect - is a marker
+  rather than a check, because `rotate` yields a `Rotated` scope in which the clip commands are not
+  part of the type. Also here: `Color` (wrapping the thread-safe `XPLMMakeColor`, with ABGR named
+  constants and `to_rgba_bytes` for buffers wanting R,G,B,A order), `Vertex` and `VertexColor`
+  layout-asserted against the SDK's structs, the `Rotation`/`Phase`/`ClipTarget` markers,
+  `TransformError`, and the line-cap pair - there is no line-cap getter, so `line_cap()` answers
+  from the documented callback default and a scope that changes the cap leaves it as it found it.
+* Added `xplm::panel::Font`, with `CharSet`, `Justification`, `FontMetrics`, `TextDrawParams` and
+  the module's `Error` (requires `xplm440`): panel-graphics text, built and measured without a
+  surface and painted with one. `Font` owns the handle `XPLMCreateFont` answers plus the TrueType
+  faces added to it, released in `Drop`, and is deliberately not `Clone`: nothing inside X-Plane
+  refcounts a font handle, so a second owner would be a second destroy and a set of dangling copies.
+  `TextDrawParams` - font, color and size, the three that travel together through a styled section -
+  holds it in an `Rc` for the same reason. Creation answers `Result` because an opaque handle can
+  come back null, and `add_face` because a path that cannot be encoded and a file X-Plane declined
+  are two bugs with two different fixes; a declined face leaves the font exactly as it was, which is
+  what makes X-Plane's "try another path" advice safe to follow. `metrics`, `measure`, `line_count`,
+  `fit_forward` and `fit_reverse` take no surface, so a box can be laid out before the first frame,
+  and the counts come back as `usize` - they index the very string they were measured from. The four
+  draws are methods on the surface: plain, fixed-spacing for readouts whose digits must not shift,
+  word-wrapped, and rotated, which turns the string rather than the coordinate system and so is
+  legal from a surface that still has its clip commands. They answer `Result` for one reason - a
+  string with an interior NUL cannot reach X-Plane at all, and a measurement that silently stopped
+  at one mis-sizes the box around it. The module's `Error` arrives with the four variants this half
+  can report: `Failed { call }` for a creator that answered a null handle, `InvalidString` wherever
+  a string crosses, `FaceLoadFailed`, and `TooLarge` for a wrap box that will not fit a `c_int`.
+* Added `xplm::panel::TextureAtlas`, with `Unbaked`, `Baked`, `TextureAtlasBaked`, `AtlasState`,
+  `ImageIndex`, `grid_cell`, `ImagePlacement`, `TextureVertex`, `TextureSource` and two more `Error`
+  variants (requires `xplm440`): images packed into one GPU texture, and five ways to draw one of
+  them. An atlas is either being filled or baked; X-Plane states which half each routine belongs to,
+  and defines **no return value** for a call made on the wrong side of that line, so there is
+  nothing to inspect at the call and the two halves are two types instead: `TextureAtlas` takes
+  images, `bake` consumes it and answers `TextureAtlasBaked`, and a draw command accepts nothing
+  else. The four adds are the file form, the file-set form and the two raw-pixel forms, and each
+  answers the `ImageIndex` X-Plane assigned - its documented `-1` becomes `Err(ImageLoadFailed)`, so
+  the negative half of the `c_int` stops existing here. Dimensions and cell counts go the other way
+  and are `NonZeroU32`, refused with `TooLarge` rather than wrapped when they will not fit a
+  positive `c_int`, and an added image's size comes back as `Option<Size<NonZeroU32>>`: X-Plane
+  answers nothing defined for an index it never handed out, so `Option` carries that and the nonzero
+  type carries the rest - legal before the bake as well as after it, because "packing an atlas never
+  resizes your images". `grid_cell` is X-Plane's `index + y * inCellsX + x` written once, with the
+  arithmetic saturating rather than wrapping into a plausible low index. The raw-pixel adds own a
+  precondition of their own: the entry points take a pointer and dimensions and no length, so
+  `rgba.len()` is checked against `width * height * 4` before X-Plane is given anything and a
+  mismatch answers `Err(BufferSizeMismatch)` naming the dimensions and both byte counts - a short
+  buffer is an out-of-bounds read inside the simulator rather than a rejected call, and it is the
+  one precondition here that could not be reported afterwards. The five draws - native size, filled,
   9-slice, scaled about a pivot inside the image, and onto a triangle-strip mesh - are methods on
-  the surface and take the atlas in an `Rc`, because keeping a handle X-Plane cannot hold for you
-  is the plugin's job; the tint is multiplied, so `Color::WHITE` is no tinting, and a mesh's
-  texture coordinates are per image and never per sheet, which is what lets one `TextureVertex`
-  array serve the atlas and the simulator's own textures alike. `TextureSource` is that second
-  half: the weather radar displays, with no handle to create, nothing to load and nothing to keep
-  alive, drawn into a rectangle or onto the same mesh - and silently skipped on an aircraft that
-  has no such hardware, which is a reason to draw a placeholder underneath rather than an error
-  to handle.
+  the surface and take the atlas in an `Rc`, because keeping a handle X-Plane cannot hold for you is
+  the plugin's job; the tint is multiplied, so `Color::WHITE` is no tinting, and a mesh's texture
+  coordinates are per image and never per sheet, which is what lets one `TextureVertex` array serve
+  the atlas and the simulator's own textures alike. `TextureSource` is that second half: the weather
+  radar displays, with no handle to create, nothing to load and nothing to keep alive, drawn into a
+  rectangle or onto the same mesh - and silently skipped on an aircraft that has no such hardware,
+  which is a reason to draw a placeholder underneath rather than an error to handle.
 * Added `xplm::panel::MaskSetup` and the three stencil commands on a surface (requires
   `xplm440`): clipping drawing to a shape instead of to a rectangle. `setup_stencil_mask` records
   a mask from the shapes its closure paints and hands back what the closure returned,

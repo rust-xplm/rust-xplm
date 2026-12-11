@@ -305,7 +305,7 @@ impl TryFrom<Vector3<f64>> for Vector3<f32> {
 ///
 /// Note that this is *not* the order the SDK's structs list the components in
 /// (`pitch, heading, roll`): that listing says nothing about application order,
-/// and those headers comment only on each field's units and sign. Fields here are
+/// and X-Plane comments there only on each field's units and sign. Fields here are
 /// named, so a conversion from a C pose assigns by name - what must never happen
 /// is reading a C triple into these fields positionally.
 ///
@@ -330,7 +330,7 @@ impl TryFrom<Vector3<f64>> for Vector3<f32> {
 ///
 /// The signs are X-Plane's: `heading` increasing is clockwise, `pitch` positive is
 /// nose up, `roll` positive is right wing down. The first two are stated by
-/// `XPLMDrawInfo_t` and `XPLMInstanceObject_t`; those headers say nothing about the
+/// `XPLMDrawInfo_t` and `XPLMInstanceObject_t`; X-Plane says nothing there about the
 /// sign of `roll`, so that one is documented from the simulator's behavior.
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
 pub struct EulerAngles<T> {
