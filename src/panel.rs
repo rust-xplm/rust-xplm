@@ -51,6 +51,11 @@
 //! routines mean anything here. Positions are panel coordinates - X to the right, Y upward,
 //! the origin the device's own.
 //!
+//! The one thing here that is not a frame is a [`Font`](crate::panel::Font): the handle, its
+//! faces, its metrics and its measurements need no surface, so they belong in
+//! [`Plugin::start`](crate::plugin::Plugin::start), where reading a font file off disk does.
+//! Only painting needs the surface a callback is handed.
+//!
 //! # Two types
 //!
 //! [`GraphicsContext`](crate::panel::GraphicsContext) is the surface, and every drawing
@@ -81,22 +86,70 @@
 //!
 //! Everything here is "main thread, in callbacks" except
 //! [`Color::rgba`](crate::panel::Color::rgba), which the header marks thread-safe. Nothing
-//! else is `Send` or `Sync`.
+//! else is `Send` or `Sync`. For the calls that create or measure - fonts, their faces and
+//! their numbers - "in callbacks" is X-Plane's way of saying the main thread: they answer from
+//! [`Plugin::start`](crate::plugin::Plugin::start) like `Window::new` does, and a handle
+//! carries the same `internal::SameThread` guard the crate's other handles do.
 
 use std::mem;
 use std::os::raw::c_int;
 
 mod context;
+mod fonts;
 mod primitives;
 mod transform;
 
 pub use context::{ClipTarget, Drawing, GraphicsContext, Phase, Rotated, Rotation, Unrotated};
+pub use fonts::{CharSet, Font, FontMetrics, Justification, TextDrawParams};
 pub use transform::{GraphicsTransform, TransformError};
 
 /// Sealing for the marker traits: the state sets are exhaustive, so nothing outside this
 /// crate can widen which commands a surface has.
 mod private {
     pub trait Sealed {}
+}
+
+/// The failures this module reports: an operation X-Plane could not perform, and a string
+/// this crate could not hand to C.
+///
+/// What is deliberately not here is a rejected coordinate or scale factor: that is
+/// [`TransformError`], a bad argument rather than a failed operation, and `Copy` along with
+/// it.
+///
+/// [`TransformError`]: crate::panel::TransformError
+#[derive(thiserror::Error, Debug, Clone)]
+pub enum Error {
+    /// An `XPLMCreate*` call answered a null handle, which is that operation having failed.
+    /// None of them documents a null or gives a reason, so the message names the operation
+    /// and stops there.
+    #[error("{call} failed")]
+    Failed {
+        /// The SDK call that failed, as it is spelled in the header.
+        call: &'static str,
+    },
+
+    /// A string with an interior NUL, which cannot reach X-Plane at all. One variant covers
+    /// every place this module crosses a string - paths, font faces, drawn and measured
+    /// text - because they fail the same way at the same boundary.
+    #[error("string contains a NUL and cannot be passed to the SDK")]
+    InvalidString(#[from] std::ffi::NulError),
+
+    /// `XPLMFontAddFace` answered 0: the face could not be loaded. X-Plane sends the reason
+    /// to the plugin's error callback and Log.txt and leaves the font exactly as it was, so
+    /// this carries no detail, and another path can be tried.
+    #[error("the font would not load that face")]
+    FaceLoadFailed,
+
+    /// A width or count that cannot be expressed as the positive `c_int` X-Plane asks for.
+    /// Only reachable with absurd values, but the alternative is a wrap that hands X-Plane a
+    /// negative one.
+    #[error("{argument} must fit in a signed 32-bit int, got {value}")]
+    TooLarge {
+        /// Which argument was too big, named as the method spells it.
+        argument: &'static str,
+        /// The value that could not be expressed.
+        value: u64,
+    },
 }
 
 /// Runs one panel-graphics frame: builds the root surface, lends a borrow of it to `f`,

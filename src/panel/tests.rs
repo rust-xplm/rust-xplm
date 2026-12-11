@@ -46,8 +46,11 @@
 
 use super::*;
 use crate::geometry::{Point, Rect};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::os::raw::c_int;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 // ---- FFI stubs -------------------------------------------------------
@@ -109,6 +112,7 @@ fn reset() {
     *record(&LAST_CAP) = None;
     *record(&LAST_PRIMITIVE) = None;
     *record(&LAST_ARGS) = None;
+    *record(&FONTS) = FontStubs::empty();
 }
 
 /// Records that a symbol was called, by name.
@@ -476,6 +480,369 @@ pub unsafe extern "C" fn XPLMQuadstripc(
     unsafe { saw_colored("XPLMQuadstripc", None, vertices, count) };
 }
 
+// ---- The fonts family -------------------------------------------------
+
+/// What the font stubs answer, and what they saw. One struct so that `reset` clears every
+/// scripted value and no test can leave an answer behind for the next one.
+#[derive(Default)]
+struct FontStubs {
+    /// Answer `XPLMCreateFont` with a null handle instead of a font.
+    creates_null: bool,
+    /// Answers for successive `XPLMFontAddFace` calls, front to back; 1 once used up.
+    face_answers: Vec<i32>,
+    /// The character set of each created font, and the handle that creation returned.
+    created_with: Vec<i32>,
+    created: Vec<usize>,
+    /// The `(font, path)` of each `XPLMFontAddFace` call, in call order.
+    faces: Vec<(usize, String)>,
+    /// The handle of each `XPLMDestroyFont` call, in call order.
+    destroyed: Vec<usize>,
+    /// What the metrics stub writes, and what it read: the size asked for, the handle, and
+    /// the `structSize` the caller declared.
+    metrics: (f32, f32, f32),
+    metrics_size: Option<f32>,
+    metrics_font: Option<usize>,
+    metrics_struct_size: Option<i32>,
+    /// What `XPLMFontMeasureString` returns, and what the three count calls return.
+    measure: f32,
+    counts: i32,
+    /// Every text call - draw or measurement - in order.
+    drawn: Vec<SeenText>,
+}
+
+impl FontStubs {
+    const fn empty() -> Self {
+        FontStubs {
+            creates_null: false,
+            face_answers: Vec::new(),
+            created_with: Vec::new(),
+            created: Vec::new(),
+            faces: Vec::new(),
+            destroyed: Vec::new(),
+            metrics: (0.0, 0.0, 0.0),
+            metrics_size: None,
+            metrics_font: None,
+            metrics_struct_size: None,
+            measure: 0.0,
+            counts: 0,
+            drawn: Vec::new(),
+        }
+    }
+}
+
+/// One text call as the stub received it. A measurement carries no color, position or
+/// justification, which is what those three `None`s mean.
+#[derive(Debug, Clone, PartialEq)]
+struct SeenText {
+    name: &'static str,
+    /// The handle, as a number, so it can be compared against the one creation returned.
+    font: usize,
+    color: Option<u32>,
+    size: f32,
+    at: Option<(f32, f32)>,
+    text: String,
+    /// `fixedSpacing`, `wrapWidth` or `angle`, whichever entry point carries one, and the
+    /// `width` a count was measured against.
+    extra: Option<f64>,
+    justification: Option<i32>,
+}
+
+/// What a text entry point carries besides the handle and the string, so the twelve stubs
+/// share one recording function.
+struct TextCall {
+    color: Option<u32>,
+    size: f32,
+    at: Option<(f32, f32)>,
+    extra: Option<f64>,
+    justification: Option<i32>,
+}
+
+static FONTS: Mutex<FontStubs> = Mutex::new(FontStubs::empty());
+/// Handles the create stub hands out. Any distinct non-null value would do; a counter is
+/// what makes "the handle a later call passed is the one this font was given" checkable.
+static NEXT_FONT_HANDLE: AtomicUsize = AtomicUsize::new(0x4000);
+
+fn fonts() -> MutexGuard<'static, FontStubs> {
+    record(&FONTS)
+}
+
+fn texts() -> Vec<SeenText> {
+    fonts().drawn.clone()
+}
+
+fn last_text() -> SeenText {
+    fonts()
+        .drawn
+        .last()
+        .cloned()
+        .expect("a text call reached the stubs")
+}
+
+/// Copies a text call out of the arguments, including the string it carried.
+///
+/// # Safety
+///
+/// `text` must be a valid pointer to a NUL-terminated string.
+unsafe fn saw_text(name: &'static str, font: *mut c_void, text: *const c_char, call: TextCall) {
+    saw(name);
+    let copied = unsafe { CStr::from_ptr(text) }
+        .to_string_lossy()
+        .into_owned();
+    fonts().drawn.push(SeenText {
+        name,
+        font: font as usize,
+        color: call.color,
+        size: call.size,
+        at: call.at,
+        text: copied,
+        extra: call.extra,
+        justification: call.justification,
+    });
+}
+
+/// A measurement: the font, the size and the string, and nothing a draw has.
+fn call_measured(size: f32, width: Option<f64>) -> TextCall {
+    TextCall {
+        color: None,
+        size,
+        at: None,
+        extra: width,
+        justification: None,
+    }
+}
+
+/// A draw: everything the params carried, plus whichever extra the entry point takes.
+fn call_drawn(color: u32, size: f32, at: (f32, f32), extra: Option<f64>, just: c_int) -> TextCall {
+    TextCall {
+        color: Some(color),
+        size,
+        at: Some(at),
+        extra,
+        justification: Some(just),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMCreateFont(charset: c_int) -> *mut c_void {
+    saw("XPLMCreateFont");
+    let mut stubs = fonts();
+    stubs.created_with.push(charset);
+    if stubs.creates_null {
+        return std::ptr::null_mut();
+    }
+    let handle = NEXT_FONT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    stubs.created.push(handle);
+    handle as *mut c_void
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMDestroyFont(font: *mut c_void) {
+    saw("XPLMDestroyFont");
+    fonts().destroyed.push(font as usize);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMFontAddFace(font: *mut c_void, ttf_path: *const c_char) -> c_int {
+    saw("XPLMFontAddFace");
+    let path = unsafe { CStr::from_ptr(ttf_path) }
+        .to_string_lossy()
+        .into_owned();
+    let mut stubs = fonts();
+    stubs.faces.push((font as usize, path));
+    if stubs.face_answers.is_empty() {
+        1
+    } else {
+        stubs.face_answers.remove(0)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMFontGetMetrics(
+    font: *mut c_void,
+    font_size: f32,
+    out_metrics: *mut xplm_sys::XPLMFontMetrics_t,
+) {
+    saw("XPLMFontGetMetrics");
+    let (height, ascent, descent) = {
+        let mut stubs = fonts();
+        stubs.metrics_struct_size = Some(unsafe { (*out_metrics).structSize });
+        stubs.metrics_size = Some(font_size);
+        stubs.metrics_font = Some(font as usize);
+        stubs.metrics
+    };
+    unsafe {
+        (*out_metrics).lineHeight = height;
+        (*out_metrics).lineAscent = ascent;
+        (*out_metrics).lineDescent = descent;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMFontMeasureString(
+    font: *mut c_void,
+    font_size: f32,
+    string: *const c_char,
+) -> f32 {
+    unsafe {
+        saw_text(
+            "XPLMFontMeasureString",
+            font,
+            string,
+            call_measured(font_size, None),
+        )
+    };
+    fonts().measure
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMFontGetLineCount(
+    font: *mut c_void,
+    font_size: f32,
+    string: *const c_char,
+    width: f32,
+) -> c_int {
+    unsafe {
+        saw_text(
+            "XPLMFontGetLineCount",
+            font,
+            string,
+            call_measured(font_size, Some(width as f64)),
+        );
+    };
+    fonts().counts
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMFontFitForward(
+    font: *mut c_void,
+    font_size: f32,
+    string: *const c_char,
+    width: f32,
+) -> c_int {
+    unsafe {
+        saw_text(
+            "XPLMFontFitForward",
+            font,
+            string,
+            call_measured(font_size, Some(width as f64)),
+        );
+    };
+    fonts().counts
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMFontFitReverse(
+    font: *mut c_void,
+    font_size: f32,
+    string: *const c_char,
+    width: f32,
+) -> c_int {
+    unsafe {
+        saw_text(
+            "XPLMFontFitReverse",
+            font,
+            string,
+            call_measured(font_size, Some(width as f64)),
+        );
+    };
+    fonts().counts
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMFontDrawString(
+    font: *mut c_void,
+    color: u32,
+    font_size: f32,
+    x: f32,
+    y: f32,
+    string: *const c_char,
+    justification: c_int,
+) {
+    unsafe {
+        saw_text(
+            "XPLMFontDrawString",
+            font,
+            string,
+            call_drawn(color, font_size, (x, y), None, justification),
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMFontDrawStringFixedSpacing(
+    font: *mut c_void,
+    color: u32,
+    font_size: f32,
+    x: f32,
+    y: f32,
+    string: *const c_char,
+    fixed_spacing: c_int,
+    justification: c_int,
+) {
+    unsafe {
+        saw_text(
+            "XPLMFontDrawStringFixedSpacing",
+            font,
+            string,
+            call_drawn(
+                color,
+                font_size,
+                (x, y),
+                Some(fixed_spacing as f64),
+                justification,
+            ),
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMFontDrawStringWordWrapped(
+    font: *mut c_void,
+    color: u32,
+    font_size: f32,
+    x: f32,
+    y: f32,
+    string: *const c_char,
+    wrap_width: c_int,
+    justification: c_int,
+) {
+    unsafe {
+        saw_text(
+            "XPLMFontDrawStringWordWrapped",
+            font,
+            string,
+            call_drawn(
+                color,
+                font_size,
+                (x, y),
+                Some(wrap_width as f64),
+                justification,
+            ),
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMFontDrawStringRotated(
+    font: *mut c_void,
+    color: u32,
+    font_size: f32,
+    x: f32,
+    y: f32,
+    string: *const c_char,
+    angle: f32,
+    justification: c_int,
+) {
+    unsafe {
+        saw_text(
+            "XPLMFontDrawStringRotated",
+            font,
+            string,
+            call_drawn(color, font_size, (x, y), Some(angle as f64), justification),
+        );
+    }
+}
+
 // ---- Fixtures ---------------------------------------------------------
 
 /// A root surface: what one callback's worth of painting starts from.
@@ -567,8 +934,12 @@ fn a_color_is_abgr_whichever_way_it_is_made() {
     );
 }
 
+/// `to_rgba_bytes` reads the packed word out in memory order. It holds the stub lock because
+/// `Color::rgba` goes through `XPLMMakeColor`: a value call still lands in the process-wide
+/// log every other test here asserts against.
 #[test]
 fn rgba_bytes_are_the_packed_word_in_memory_order() {
+    let _guard = serialized();
     let color = Color::rgba(0.1, 0.2, 0.3, 0.4);
     assert_eq!(
         color.to_rgba_bytes(),
@@ -1198,5 +1569,611 @@ fn a_scissor_rectangle_arrives_in_the_sdks_parameter_order() {
             .into_iter()
             .collect::<Vec<f64>>(),
         "an inverted rectangle is passed through unchanged, as the header leaves it"
+    );
+}
+
+// ---- Fonts ------------------------------------------------------------
+
+/// A font the stubs handed out.
+fn stub_font() -> Font {
+    Font::new(CharSet::Unicode).expect("the stub hands out a handle")
+}
+
+/// The handle the most recent `XPLMCreateFont` says it returned.
+fn font_handle() -> usize {
+    *fonts().created.last().expect("a font was created")
+}
+
+#[test]
+fn a_font_is_released_once_with_the_handle_xplane_answered() {
+    let _guard = serialized();
+    reset();
+
+    let font = stub_font();
+    let handle = font_handle();
+    assert_eq!(
+        calls(),
+        vec!["XPLMCreateFont"],
+        "creating a font costs one call, and no face is added that nobody asked for"
+    );
+
+    drop(font);
+    assert_eq!(calls(), vec!["XPLMCreateFont", "XPLMDestroyFont"]);
+    assert_eq!(
+        fonts().destroyed,
+        vec![handle],
+        "released exactly once, as the same handle it came from"
+    );
+}
+
+#[test]
+fn a_null_font_handle_is_a_failed_creation_with_nothing_to_release() {
+    let _guard = serialized();
+    reset();
+    fonts().creates_null = true;
+
+    let error = Font::new(CharSet::Digits).expect_err("the stub answered a null handle");
+    assert!(
+        matches!(
+            error,
+            Error::Failed {
+                call: "XPLMCreateFont"
+            }
+        ),
+        "the failure names the operation and claims no reason: {error}"
+    );
+    assert_eq!(error.to_string(), "XPLMCreateFont failed");
+    assert!(
+        fonts().destroyed.is_empty(),
+        "a null is never stored, so there is no font to destroy and no null to pass later"
+    );
+}
+
+#[test]
+fn a_character_set_arrives_as_the_number_xplane_gives_it() {
+    let _guard = serialized();
+    reset();
+
+    let made: Vec<Font> = [CharSet::Digits, CharSet::Ascii, CharSet::Unicode]
+        .iter()
+        .map(|set| Font::new(*set).expect("the stub hands out a handle"))
+        .collect();
+
+    assert_eq!(
+        fonts().created_with,
+        vec![
+            xplm_sys::xplm_CharSetDigits as c_int,
+            xplm_sys::xplm_CharSetASCII as c_int,
+            xplm_sys::xplm_CharSetUnicode as c_int,
+        ],
+        "each set reaches X-Plane as its own value, in the order asked for"
+    );
+    assert_eq!(made.len(), 3);
+    assert_eq!(fonts().created.len(), 3);
+    assert!(
+        fonts().created.windows(2).all(|pair| pair[0] != pair[1]),
+        "three fonts, three handles: nothing is handed out twice"
+    );
+}
+
+#[test]
+fn a_face_path_with_an_interior_nul_never_reaches_xplane() {
+    let _guard = serialized();
+    reset();
+
+    let mut font = stub_font();
+    let error = font
+        .add_face("fonts/De\x00jaVu.ttf")
+        .expect_err("an interior NUL cannot cross");
+    assert!(
+        matches!(error, Error::InvalidString(_)),
+        "reported as a string that cannot be sent, not as a file X-Plane would not load: \
+         {error}"
+    );
+    assert_eq!(
+        calls(),
+        vec!["XPLMCreateFont"],
+        "the refusal happens ahead of the FFI call, so X-Plane never saw the path"
+    );
+    assert!(fonts().faces.is_empty());
+}
+
+#[test]
+fn a_declined_face_leaves_the_font_alone_so_another_path_can_be_tried() {
+    let _guard = serialized();
+    reset();
+
+    let mut font = stub_font();
+    let handle = font_handle();
+    fonts().face_answers = vec![0, 1];
+
+    let error = font
+        .add_face("fonts/absent.ttf")
+        .expect_err("the stub answered the header's 0");
+    assert!(matches!(error, Error::FaceLoadFailed), "{error}");
+    assert_eq!(error.to_string(), "the font would not load that face");
+    assert_eq!(
+        calls(),
+        vec!["XPLMCreateFont", "XPLMFontAddFace"],
+        "a refused face does not destroy the font it was offered to"
+    );
+
+    font.add_face("fonts/present.ttf")
+        .expect("\"the font is left exactly as it was, so you can try another path\"");
+    assert!(
+        fonts().faces.iter().all(|(seen, _)| *seen == handle),
+        "the retry is on the same font, untouched by the failure"
+    );
+}
+
+#[test]
+fn the_fallback_chain_is_the_order_the_faces_were_added() {
+    let _guard = serialized();
+    reset();
+
+    let mut font = stub_font();
+    for path in ["fonts/latin.ttf", "fonts/greek.ttf", "fonts/fallback.ttf"] {
+        font.add_face(path).expect("the stub accepts a face");
+    }
+
+    assert_eq!(
+        fonts()
+            .faces
+            .iter()
+            .map(|(_, path)| path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["fonts/latin.ttf", "fonts/greek.ttf", "fonts/fallback.ttf"],
+        "the chain X-Plane searches is the sequence these calls made, in this order"
+    );
+}
+
+#[test]
+fn metrics_are_asked_for_at_a_size_and_arrive_in_their_own_fields() {
+    let _guard = serialized();
+    reset();
+
+    let font = stub_font();
+    let handle = font_handle();
+    fonts().metrics = (14.0, 11.0, 3.0);
+
+    let metrics = font.metrics(18.0);
+    assert_eq!(fonts().metrics_size, Some(18.0));
+    assert_eq!(fonts().metrics_font, Some(handle));
+    assert_eq!(
+        fonts().metrics_struct_size,
+        Some(mem::size_of::<xplm_sys::XPLMFontMetrics_t>() as c_int),
+        "the struct says its own size before X-Plane writes to it, as the header requires"
+    );
+    assert_eq!(
+        metrics,
+        FontMetrics {
+            line_height: 14.0,
+            line_ascent: 11.0,
+            line_descent: 3.0
+        },
+        "three different values, so a field copied out of the wrong one fails"
+    );
+}
+
+#[test]
+fn a_measurement_carries_the_font_the_size_and_the_exact_bytes() {
+    let _guard = serialized();
+    reset();
+
+    let font = stub_font();
+    let handle = font_handle();
+    fonts().measure = 42.5;
+
+    assert_eq!(font.measure(16.0, "IAS").expect("no NUL"), 42.5);
+    let seen = last_text();
+    assert_eq!(seen.name, "XPLMFontMeasureString");
+    assert_eq!(seen.font, handle);
+    assert_eq!(seen.size, 16.0);
+    assert_eq!(seen.text, "IAS");
+    assert_eq!(
+        (seen.color, seen.at, seen.justification),
+        (None, None, None),
+        "a measurement paints nothing, so it carries no color, anchor or justification"
+    );
+}
+
+#[test]
+fn a_count_is_a_usize_the_string_can_be_cut_at() {
+    let _guard = serialized();
+    reset();
+
+    let font = stub_font();
+    let handle = font_handle();
+    fonts().counts = 4;
+    let text = "120 KIAS";
+
+    assert_eq!(font.line_count(16.0, text, 60.0).expect("no NUL"), 4);
+    assert_eq!(font.fit_reverse(16.0, text, 60.0).expect("no NUL"), 4);
+    let forward = font.fit_forward(16.0, text, 60.0).expect("no NUL");
+    let (kept, dropped) = text.split_at(forward);
+    assert_eq!(
+        (kept, dropped),
+        ("120 ", "KIAS"),
+        "the reason a count is a `usize`: it indexes the very string it measured"
+    );
+
+    let seen = texts();
+    assert_eq!(
+        seen.iter().map(|seen| seen.extra).collect::<Vec<_>>(),
+        vec![Some(60.0); 3],
+        "the width each count was measured against"
+    );
+    assert!(seen
+        .iter()
+        .all(|seen| seen.font == handle && seen.size == 16.0));
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMCreateFont",
+            "XPLMFontGetLineCount",
+            "XPLMFontFitReverse",
+            "XPLMFontFitForward",
+        ]
+    );
+}
+
+#[test]
+fn a_count_that_cannot_be_negative_does_not_wrap() {
+    let _guard = serialized();
+    reset();
+
+    let font = stub_font();
+    fonts().counts = -1;
+
+    assert_eq!(font.line_count(16.0, "IAS", 0.0).expect("no NUL"), 0);
+    assert_eq!(font.fit_forward(16.0, "IAS", 0.0).expect("no NUL"), 0);
+    assert_eq!(
+        font.fit_reverse(16.0, "IAS", 0.0).expect("no NUL"),
+        0,
+        "an answer X-Plane documents as a count still cannot become a four-billion-character \
+         string on the way to a slice"
+    );
+}
+
+#[test]
+fn each_text_draw_reaches_the_entry_point_xplane_offers() {
+    let _guard = serialized();
+    reset();
+
+    let font = Rc::new(stub_font());
+    let handle = font_handle();
+    let params = TextDrawParams {
+        font: Rc::clone(&font),
+        color: Color::WHITE,
+        size: 16.0,
+    };
+    let mut surface = root();
+    let at = Point::from_xy(8.0, 44.0);
+
+    surface
+        .draw_text(&params, at, "IAS", Justification::Left)
+        .expect("no NUL");
+    surface
+        .draw_text_fixed(&params, at, "120", 12, Justification::Center)
+        .expect("no NUL");
+    surface
+        .draw_text_wrapped(&params, at, "PULL UP", 180, Justification::Right)
+        .expect("no NUL");
+    surface
+        .draw_text_rotated(&params, at, "GS", 30.0, Justification::Center)
+        .expect("no NUL");
+
+    let seen = texts();
+    assert_eq!(
+        seen.iter()
+            .map(|seen| seen.name)
+            .collect::<Vec<&'static str>>(),
+        vec![
+            "XPLMFontDrawString",
+            "XPLMFontDrawStringFixedSpacing",
+            "XPLMFontDrawStringWordWrapped",
+            "XPLMFontDrawStringRotated",
+        ]
+    );
+    assert!(
+        seen.iter().all(|seen| seen.font == handle),
+        "all four draws are made with this font: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .all(|seen| seen.color == Some(Color::WHITE.as_raw())
+                && seen.size == 16.0
+                && seen.at == Some((8.0, 44.0))),
+        "font, color, size and anchor come out of the params, every call: {seen:?}"
+    );
+    assert_eq!(
+        seen.iter()
+            .map(|seen| seen.extra)
+            .collect::<Vec<Option<f64>>>(),
+        vec![None, Some(12.0), Some(180.0), Some(30.0)],
+        "fixed spacing, the wrap box and the angle each reach their own call and no other"
+    );
+    assert_eq!(
+        seen.iter()
+            .map(|seen| seen.text.as_str())
+            .collect::<Vec<&str>>(),
+        vec!["IAS", "120", "PULL UP", "GS"]
+    );
+}
+
+#[test]
+fn a_justification_arrives_as_the_number_xplane_gives_it() {
+    let _guard = serialized();
+    reset();
+
+    let font = Rc::new(stub_font());
+    let params = TextDrawParams {
+        font: Rc::clone(&font),
+        color: Color::BLACK,
+        size: 12.0,
+    };
+    let mut surface = root();
+
+    let want = [
+        xplm_sys::xplm_JustLeft,
+        xplm_sys::xplm_JustCenter,
+        xplm_sys::xplm_JustRight,
+    ];
+    for (justification, want) in [
+        Justification::Left,
+        Justification::Center,
+        Justification::Right,
+    ]
+    .iter()
+    .copied()
+    .zip(want)
+    {
+        surface
+            .draw_text(&params, Point::from_xy(0.0, 0.0), "x", justification)
+            .expect("no NUL");
+        assert_eq!(
+            last_text().justification,
+            Some(want as c_int),
+            "{justification:?} must arrive as X-Plane's own value"
+        );
+    }
+}
+
+#[test]
+fn a_nul_in_text_is_refused_by_every_call_that_crosses_one() {
+    let _guard = serialized();
+    reset();
+
+    let font = Rc::new(stub_font());
+    let params = TextDrawParams {
+        font: Rc::clone(&font),
+        color: Color::WHITE,
+        size: 16.0,
+    };
+    let mut surface = root();
+    let at = Point::from_xy(8.0, 8.0);
+    let bad = "IAS\u{0}120";
+
+    reset();
+    let reported = vec![
+        surface
+            .draw_text(&params, at, bad, Justification::Left)
+            .unwrap_err()
+            .to_string(),
+        surface
+            .draw_text_fixed(&params, at, bad, 12, Justification::Left)
+            .unwrap_err()
+            .to_string(),
+        surface
+            .draw_text_wrapped(&params, at, bad, 180, Justification::Left)
+            .unwrap_err()
+            .to_string(),
+        surface
+            .draw_text_rotated(&params, at, bad, 10.0, Justification::Left)
+            .unwrap_err()
+            .to_string(),
+        font.measure(16.0, bad).unwrap_err().to_string(),
+        font.line_count(16.0, bad, 40.0).unwrap_err().to_string(),
+        font.fit_forward(16.0, bad, 40.0).unwrap_err().to_string(),
+        font.fit_reverse(16.0, bad, 40.0).unwrap_err().to_string(),
+    ];
+
+    assert_eq!(
+        reported,
+        vec!["string contains a NUL and cannot be passed to the SDK"; 8],
+        "all four draws and all four measurements answer the one failure the same way"
+    );
+    let issued = calls();
+    assert!(
+        issued.is_empty(),
+        "and none of the eight reached X-Plane, so nothing was drawn and nothing was \
+         measured short: {issued:?}"
+    );
+}
+
+#[test]
+fn a_wrap_box_too_wide_for_a_signed_int_is_refused_rather_than_wrapped() {
+    let _guard = serialized();
+    reset();
+
+    let font = Rc::new(stub_font());
+    let params = TextDrawParams {
+        font: Rc::clone(&font),
+        color: Color::WHITE,
+        size: 16.0,
+    };
+    let mut surface = root();
+
+    let error = surface
+        .draw_text_wrapped(
+            &params,
+            Point::from_xy(0.0, 0.0),
+            "PULL UP",
+            u32::MAX,
+            Justification::Left,
+        )
+        .expect_err("no wrap box is that wide");
+    assert!(
+        matches!(
+            error,
+            Error::TooLarge {
+                argument: "wrap_width",
+                value: 4_294_967_295
+            }
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "wrap_width must fit in a signed 32-bit int, got 4294967295"
+    );
+    assert_eq!(
+        calls(),
+        vec!["XPLMCreateFont"],
+        "refused on this side, so X-Plane is never handed what would have been a negative box"
+    );
+}
+
+#[test]
+fn text_draw_params_count_their_font_rather_than_copying_it() {
+    let _guard = serialized();
+    reset();
+
+    let font = Rc::new(stub_font());
+    let handle = font_handle();
+    let label = TextDrawParams {
+        font: Rc::clone(&font),
+        color: Color::WHITE,
+        size: 16.0,
+    };
+    let mut value = label.clone();
+    value.size = 24.0;
+    assert_eq!(
+        Rc::strong_count(&font),
+        3,
+        "one font, three owners, one handle at X-Plane"
+    );
+
+    let mut surface = root();
+    surface
+        .draw_text(
+            &label,
+            Point::from_xy(0.0, 30.0),
+            "IAS",
+            Justification::Left,
+        )
+        .expect("no NUL");
+    surface
+        .draw_text(&value, Point::from_xy(0.0, 8.0), "120", Justification::Left)
+        .expect("no NUL");
+
+    let seen = texts();
+    assert!(
+        seen.iter().all(|seen| seen.font == handle),
+        "both params draw with the one font: {seen:?}"
+    );
+    assert_eq!(
+        seen.iter().map(|seen| seen.size).collect::<Vec<f32>>(),
+        vec![16.0, 24.0],
+        "and each at the size its own value carries"
+    );
+
+    drop(label);
+    drop(value);
+    assert!(
+        fonts().destroyed.is_empty(),
+        "a params value that goes away does not release the font it names"
+    );
+    drop(font);
+    assert_eq!(
+        fonts().destroyed,
+        vec![handle],
+        "the font is released when the last owner of it is"
+    );
+}
+
+#[test]
+fn a_rotated_surface_still_draws_text() {
+    let _guard = serialized();
+    reset();
+
+    let font = Rc::new(stub_font());
+    let params = TextDrawParams {
+        font: Rc::clone(&font),
+        color: Color::WHITE,
+        size: 14.0,
+    };
+    let mut surface = root();
+
+    let drawn = surface
+        .transform()
+        .rotate(Point::from_xy(120.0, 120.0), 30.0)
+        .expect("finite rotation")
+        .perform(|rotated| {
+            rotated.draw_text(
+                &params,
+                Point::from_xy(120.0, 120.0),
+                "HDG",
+                Justification::Center,
+            )
+        });
+
+    drawn.expect("text is legal while a rotation is in force; only the clip commands go");
+    assert_eq!(last_text().name, "XPLMFontDrawString");
+}
+
+#[test]
+fn panel_error_stays_plain_data() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Error>();
+    assert_send_sync::<FontMetrics>();
+    assert_eq!(mem::size_of::<FontMetrics>(), 3 * mem::size_of::<f32>());
+
+    // The one foreign thing the enum can hold, converted on the way in rather than
+    // re-described, which is what lets the eight text calls and a face path share it.
+    let nul = CString::new("a\0b").expect_err("a NUL is what this is testing");
+    let error: Error = nul.into();
+    assert!(matches!(error, Error::InvalidString(_)));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_font_released_on_another_thread_panics_before_the_sdk_call() {
+    let _guard = serialized();
+    reset();
+
+    let font = stub_font();
+
+    // `Font` is `!Send`, so reaching another thread needs the kind of `unsafe` a handle
+    // stashed in a `static`, or leaked and reclaimed later, would effectively perform.
+    struct SendFont(*mut Font);
+    // SAFETY: test-only stand-in for that pattern; the font is dropped exactly once, in the
+    // spawned thread.
+    unsafe impl Send for SendFont {}
+    // Taken through a method, not `raw.0`: a field path in the closure body would capture
+    // the `!Send` pointer itself instead of the wrapper.
+    impl SendFont {
+        fn into_raw(self) -> *mut Font {
+            self.0
+        }
+    }
+
+    let raw = SendFont(Box::into_raw(Box::new(font)));
+    let panicked = std::thread::spawn(move || {
+        catch_unwind(AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(raw.into_raw()) });
+        }))
+        .is_err()
+    })
+    .join()
+    .expect("the guard must panic, not abort the process");
+
+    assert!(
+        panicked,
+        "dropping a font off the thread that created it must panic in a debug build"
+    );
+    assert!(
+        fonts().destroyed.is_empty(),
+        "the guard must fire before `XPLMDestroyFont`, not after it"
     );
 }

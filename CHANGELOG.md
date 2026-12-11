@@ -22,6 +22,27 @@
   structs, the `Rotation`/`Phase`/`ClipTarget` markers, `TransformError`, and the line-cap
   pair - there is no line-cap getter, so `line_cap()` answers from the documented callback
   default and a scope that changes the cap leaves it as it found it.
+* Added `xplm::panel::Font`, with `CharSet`, `Justification`, `FontMetrics`,
+  `TextDrawParams` and the module's `Error` (requires `xplm440`): panel-graphics text, built
+  and measured without a surface and painted with one. `Font` owns the handle
+  `XPLMCreateFont` answers plus the TrueType faces added to it, released in `Drop`, and is
+  deliberately not `Clone`: nothing inside X-Plane refcounts a font handle, so a second owner
+  would be a second destroy and a set of dangling copies. `TextDrawParams` - font, color and
+  size, the three that travel together through a styled section - holds it in an `Rc` for the
+  same reason. Creation answers `Result` because an opaque handle can come back null, and
+  `add_face` because a path that cannot be encoded and a file X-Plane declined are two bugs
+  with two different fixes; a declined face leaves the font exactly as it was, which is what
+  makes the header's "try another path" advice safe to follow. `metrics`, `measure`,
+  `line_count`, `fit_forward` and `fit_reverse` take no surface, so a box can be laid out
+  before the first frame, and the counts come back as `usize` - they index the very string
+  they were measured from. The four draws are methods on the surface: plain, fixed-spacing for
+  readouts whose digits must not shift, word-wrapped, and rotated, which turns the string
+  rather than the coordinate system and so is legal from a surface that still has its clip
+  commands. They answer `Result` for one reason - a string with an interior NUL cannot reach
+  X-Plane at all, and a measurement that silently stopped at one mis-sizes the box around it.
+  The module's `Error` arrives with the four variants this half can report: `Failed { call }`
+  for a creator that answered a null handle, `InvalidString` wherever a string crosses,
+  `FaceLoadFailed`, and `TooLarge` for a wrap box that will not fit a `c_int`.
 * Split avionics' draw hooks by content type, so a panel-graphics device can never be handed
   an OpenGL callback (breaking, on the unreleased 4.4 surface). `ScreenDraw` and
   `BuiltinDraw` are now documented as what they always were - the OpenGL-content hooks - and
@@ -37,8 +58,12 @@
   so `DeviceInput` serves both content types from the same callbacks.
 * Added the `panel_g1000` example plugin (requires `xplm440`), which creates a device drawn
   entirely with panel graphics - a case, a clipped horizon, a needle rotated about the
-  instrument's centre and a gradient scale - and so shows the one ordering the rotation rule
-  imposes: the clipped instrument is drawn before the needle turns, not after.
+  instrument's centre, a gradient scale, and labels - and so shows the one ordering the
+  rotation rule imposes: the clipped instrument is drawn before the needle turns, not after.
+  Its text half shows the two shapes a delegate needs around labels: faces offered in fallback
+  order at start-up, and every fallible call collected in one `draw_body` whose error the hook
+  reports at its own boundary, because `panel_draw` answers `()` and a `?` inside it has
+  nowhere to go.
 
 * Added `Avionics::set_mapped_to_vr`, `Avionics::is_mapped_to_vr` and `Avionics::bind_to`: the
   two things 4.4 lets a device this plugin created do that it will not do for X-Plane's own
