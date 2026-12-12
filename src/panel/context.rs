@@ -48,9 +48,12 @@
 //! leave them as it found them.
 
 use super::private::Sealed;
+use super::retained::Resource;
 use super::LineCap;
 use crate::panel::GraphicsTransform;
 use std::marker::PhantomData;
+use std::mem;
+use std::rc::Rc;
 
 /// The zero-sized type a [`GraphicsContext`]'s lifetime is a borrow of, so a context
 /// cannot outlive the callback that issued it. Never constructed.
@@ -109,7 +112,15 @@ impl Rotation for Rotated {}
 /// What a surface or a scope is being used *for*, which is a separate question from
 /// [`Rotation`]: a recording may be taken rotated or not, and so may a stencil mask. Every
 /// state on this axis takes commands away rather than giving any back.
-pub trait Phase: Sealed {}
+pub trait Phase: Sealed {
+    /// Whether a surface in this phase has to outlive what it was drawn with, and so holds a
+    /// reference to each resource a command names.
+    ///
+    /// Only [`Recording`] does, because a replay happens later, at a site that has not been chosen
+    /// yet. The other phases paint immediately and keep nothing, so a draw that takes a resource
+    /// there clones nothing, allocates nothing and leaves the plugin's reference count alone.
+    const CAPTURES_RESOURCES: bool;
+}
 
 /// Painting into the state currently in force: the phase of a callback's root surface and
 /// of every surface a [`perform`] hands to its closure.
@@ -119,7 +130,9 @@ pub trait Phase: Sealed {}
 pub enum Drawing {}
 
 impl Sealed for Drawing {}
-impl Phase for Drawing {}
+impl Phase for Drawing {
+    const CAPTURES_RESOURCES: bool = false;
+}
 
 /// Painting into the stencil buffer instead of onto the screen, which is what
 /// [`setup_stencil_mask`] puts a surface in for as long as its closure runs.
@@ -134,19 +147,69 @@ impl Phase for Drawing {}
 pub enum MaskSetup {}
 
 impl Sealed for MaskSetup {}
-impl Phase for MaskSetup {}
+impl Phase for MaskSetup {
+    const CAPTURES_RESOURCES: bool = false;
+}
+
+/// Capturing commands into a [`RetainedDrawing`] instead of rendering them. The four recording
+/// functions - `record`, `try_record`, `record_rotatable` and `try_record_rotatable` - put a
+/// surface in this phase for as long as their body runs.
+///
+/// Two things are missing from it. A [`TouchZone`](crate::panel::TouchZone) is X-Plane's own
+/// prohibition ("a zone cannot be declared inside a `XPLMBeginRetainedDrawing` recording"), and the
+/// stencil selection commands are per-frame drawing state, which a recording has no use for.
+///
+/// The clip set stays available, because a recording may contain a clipped scope: X-Plane says a
+/// batch is legal while recording and describes a recording as possibly holding an inset display.
+/// That is why [`ClipTarget`] covers this phase and not `MaskSetup`.
+///
+/// This is also the only phase whose surface keeps the resources it drew with; see
+/// `CAPTURES_RESOURCES`.
+///
+/// [`RetainedDrawing`]: crate::panel::RetainedDrawing
+/// [`RetainedDrawing::record`]: crate::panel::RetainedDrawing::record
+/// [`RetainedDrawing::record_rotatable`]: crate::panel::RetainedDrawing::record_rotatable
+///
+/// ```compile_fail
+/// # use xplm::panel::{RetainedDrawing, TouchZone, TouchZoneKind};
+/// // Neither flavor's surface can declare a zone: X-Plane forbids the call while a recording is
+/// // open, and nothing here has to check that to keep it impossible.
+/// RetainedDrawing::record(|g| {
+///     g.accumulate_touch_zone(TouchZone {
+///         kind: TouchZoneKind::Nothing,
+///         rect: xplm::geometry::Rect::from_left_top_right_bottom(0, 10, 10, 0),
+///     });
+/// });
+/// ```
+///
+/// ```compile_fail
+/// # use xplm::panel::RetainedDrawing;
+/// // Nor can one select or erase a stencil mask: that is per-frame drawing state, and a recording
+/// // has no frames of its own.
+/// RetainedDrawing::record(|g| {
+///     g.use_stencil_mask(0b0000_0001, 0b0000_0001);
+/// });
+/// ```
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum Recording {}
+
+impl Sealed for Recording {}
+impl Phase for Recording {
+    const CAPTURES_RESOURCES: bool = true;
+}
 
 /// The phases in which something is actually being clipped.
 ///
 /// A grouping trait rather than an `impl` block per phase per command: Rust has no negative
 /// bounds, so one `impl<P: ClipTarget>` keeps the pairs in step by construction.
 ///
-/// [`MaskSetup`] is deliberately absent: geometry that is marking a stencil bit is not being
-/// drawn to the screen, so there is no rectangle for a scissor to clip and a call that asked for
-/// one would be a bug the types can simply not write.
+/// [`MaskSetup`] is absent: geometry that marks a stencil bit is not drawn to the screen, so there
+/// is no rectangle for a scissor to clip. [`Recording`] is present, because a recording may contain
+/// a clipped scope.
 pub trait ClipTarget: Phase {}
 
 impl ClipTarget for Drawing {}
+impl ClipTarget for Recording {}
 
 /// The drawing surface: the panel-graphics state this callback paints into, and the only
 /// way to reach a drawing command.
@@ -185,6 +248,14 @@ pub struct GraphicsContext<'p, R: Rotation = Unrotated, P: Phase = Drawing> {
     stencil: StencilSelection,
     /// The selection to re-issue when this surface ends: the one that was in force before it.
     restored_stencil: StencilSelection,
+    /// What a recording was drawn with: one reference per distinct resource, so the finished
+    /// [`RetainedDrawing`](crate::panel::RetainedDrawing) cannot outlive a font or an atlas. Only
+    /// the [`Recording`] phase adds anything here; see [`report_resource`].
+    ///
+    /// The list is in every instantiation of the surface, not only the recording ones, because
+    /// [`restated`](GraphicsContext::restated) turns one into another; that is only sound while no
+    /// field depends on a marker.
+    captured: Vec<Rc<dyn Resource>>,
     /// The borrow of the callback that issued this surface.
     _anchor: PhantomData<&'p mut Callback>,
     /// Ties the markers to the type; both are zero-sized and never values.
@@ -231,6 +302,8 @@ macro_rules! assert_surface_layout_matches_the_root {
 assert_surface_layout_matches_the_root!(Rotated, Drawing);
 assert_surface_layout_matches_the_root!(Unrotated, MaskSetup);
 assert_surface_layout_matches_the_root!(Rotated, MaskSetup);
+assert_surface_layout_matches_the_root!(Unrotated, Recording);
+assert_surface_layout_matches_the_root!(Rotated, Recording);
 
 impl<'p> GraphicsContext<'p, Unrotated, Drawing> {
     /// The surface a draw callback paints into.
@@ -245,6 +318,28 @@ impl<'p> GraphicsContext<'p, Unrotated, Drawing> {
             restored_cap: LineCap::default(),
             stencil: StencilSelection::OFF,
             restored_stencil: StencilSelection::OFF,
+            captured: Vec::new(),
+            _anchor: PhantomData,
+            _markers: PhantomData,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl<'p, R: Rotation> GraphicsContext<'p, R, Recording> {
+    /// The surface a recording body draws on, in either flavor.
+    ///
+    /// It starts at the same state a callback's root starts at - `Butt`, no stencil test - rather
+    /// than copying the caller's, because X-Plane records the drawing and not the state around it.
+    /// `R` is the flavor's marker, which is the only difference between the two entry points:
+    /// `Unrotated` leaves the clip commands in place and `Rotated` removes them.
+    pub(crate) fn recording_root() -> Self {
+        GraphicsContext {
+            line_cap: LineCap::default(),
+            restored_cap: LineCap::default(),
+            stencil: StencilSelection::OFF,
+            restored_stencil: StencilSelection::OFF,
+            captured: Vec::new(),
             _anchor: PhantomData,
             _markers: PhantomData,
             _not_send: PhantomData,
@@ -261,10 +356,42 @@ impl<'p, R: Rotation, P: Phase> GraphicsContext<'p, R, P> {
             restored_cap: line_cap,
             stencil,
             restored_stencil: stencil,
+            captured: Vec::new(),
             _anchor: PhantomData,
             _markers: PhantomData,
             _not_send: PhantomData,
         }
+    }
+
+    /// Notes that a command used the resource behind `handle`. The four text forms, the five image
+    /// forms and [`draw_retained`] all call it.
+    ///
+    /// Only a recording keeps anything: in the other two phases the body of this function is
+    /// optimized away entirely, so a draw there neither clones a reference nor changes the plugin's
+    /// own reference count.
+    ///
+    /// Inside a recording, the list holds one reference per distinct resource. A label loop can
+    /// draw with the same font two hundred times; the capture rule only needs that font to stay
+    /// alive, so one reference is enough.
+    pub(crate) fn report_resource<T: Resource>(&mut self, handle: &Rc<T>) {
+        if !P::CAPTURES_RESOURCES {
+            return;
+        }
+        // Two steps because `Rc::clone` returns `Self`: the reference has to be counted as its own
+        // type before it can be erased, or the compiler wants `&Rc<dyn Resource>` as the argument.
+        let owned: Rc<T> = Rc::clone(handle);
+        let held: Rc<dyn Resource> = owned;
+        // Identity, not value: two atlases whose handles differ are two resources, and one atlas
+        // reported twice is one reference.
+        if !self.captured.iter().any(|kept| Rc::ptr_eq(kept, &held)) {
+            self.captured.push(held);
+        }
+    }
+
+    /// Takes the captured references out of this surface, for the recording that is about to own
+    /// them.
+    pub(crate) fn take_captured(&mut self) -> Vec<Rc<dyn Resource>> {
+        mem::take(&mut self.captured)
     }
 
     /// The cap lines drawn through this surface end with.

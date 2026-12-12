@@ -161,6 +161,27 @@
   waits on a panel-graphics window. `panel_g1000` puts a button in its bottom margin, darkens it
   from the answer, and has its handler fire the plugin's own command rather than reach back for
   the device the handler lives in.
+* Added `xplm::panel::RetainedDrawing`, `RecordingError`, `PlaceUnrotated`, `Anywhere`,
+  `ReplayMarker` and `ReplayableAt`, plus the `Recording` phase (requires `xplm440`): commands are
+  recorded once and replayed as a single `draw_retained` call. Two of them take a body that returns
+  nothing - `record` and `record_rotatable` - and two take a body that can fail and carry its error
+  out unwrapped - `try_record` and `try_record_rotatable`. `record` and `try_record` leave the clip
+  commands available to the body and return a `RetainedDrawing<PlaceUnrotated>`, replayable only
+  where no rotation is in effect; the two rotatable forms remove them and return a
+  `RetainedDrawing<Anywhere>`, replayable anywhere. `draw_retained` checks the marker against the
+  surface, so replaying needs no error case, and a recording that may contain something axis-aligned
+  cannot be drawn under a rotation. `PlaceUnrotated` uses the same word as the surface's `Unrotated`
+  marker, so a refusal names both halves: `PlaceUnrotated: ReplayableAt<Rotated>`. The plain forms
+  answer `RecordingError<Infallible>`, whose `ClosureFailed` arm is never constructed; the `try_`
+  forms
+  answer `RecordingError<E>`, which carries the plugin's own error and is reachable from `source()`.
+  Nesting recording sessions is the only run-time check, because recording takes no surface that
+  could see it: a nested call returns `RecordingNested` without starting a session, and its body
+  never runs. A guard ends the session when a body fails or panics. A recording also keeps one
+  reference per distinct font and atlas its body drew with: X-Plane makes destroying a resource a
+  recording refers to undefined behavior, so the plugin no longer has to order the two, and a
+  resource-taking draw outside a recording still clones nothing.
+
 * Added `Avionics::set_mapped_to_vr`, `Avionics::is_mapped_to_vr` and `Avionics::bind_to`: the
   two things 4.4 lets a device this plugin created do that it will not do for X-Plane's own
   devices. One is to put the device's popup in a VR floating window, at the sizes it was created

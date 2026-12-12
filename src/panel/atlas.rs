@@ -594,6 +594,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
         top_left: Point<f32>,
     ) {
         let (x, y) = top_left.into_xy();
+        self.report_resource(atlas);
         unsafe {
             xplm_sys::XPLMTextureAtlasDrawAt(
                 atlas.handle.as_ptr(),
@@ -613,6 +614,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
         tint: Color,
         rect: Rect<f32>,
     ) {
+        self.report_resource(atlas);
         unsafe {
             xplm_sys::XPLMTextureAtlasDrawIn(
                 atlas.handle.as_ptr(),
@@ -637,6 +639,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
         tint: Color,
         rect: Rect<f32>,
     ) {
+        self.report_resource(atlas);
         unsafe {
             xplm_sys::XPLMTextureAtlasDrawStretched(
                 atlas.handle.as_ptr(),
@@ -694,6 +697,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
         let (x_panel, y_panel) = placement.at_panel.into_xy();
         let (x_atlas, y_atlas) = placement.pivot_in_image.into_xy();
         let (x_scale, y_scale) = placement.scale.into_wh();
+        self.report_resource(atlas);
         unsafe {
             xplm_sys::XPLMTextureAtlasDrawScaled(
                 atlas.handle.as_ptr(),
@@ -734,6 +738,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
             "draw_image_mesh: {} vertices, a triangle strip needs at least 3",
             mesh.len()
         );
+        self.report_resource(atlas);
         unsafe {
             xplm_sys::XPLMTextureAtlasDrawMesh(
                 atlas.handle.as_ptr(),

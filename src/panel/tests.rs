@@ -47,6 +47,7 @@
 use super::*;
 use crate::command::Command;
 use crate::geometry::{Point, Rect, Size};
+use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::num::NonZeroU32;
 use std::os::raw::{c_int, c_uint};
@@ -118,6 +119,7 @@ fn reset() {
     *record(&ATLASES) = AtlasStubs::empty();
     *record(&STENCIL) = StencilStubs::empty();
     *record(&TOUCH) = TouchStubs::empty();
+    *record(&RETAINED) = RetainedStubs::empty();
 }
 
 /// Records that a symbol was called, by name.
@@ -1482,6 +1484,78 @@ pub unsafe extern "C" fn XPLMFindCommand(name: *const c_char) -> *mut c_void {
     };
     record(&TOUCH).lookups.push(text);
     NEXT_COMMAND.fetch_add(1, Ordering::Relaxed) as *mut c_void
+}
+
+// ---- Retained drawing --------------------------------------------------
+
+/// What the recording family scripted and saw: the pair, the replays and the releases - which
+/// together are the whole of what X-Plane can be asked to do with a recorded drawing.
+struct RetainedStubs {
+    /// Answer `XPLMEndRetainedDrawing` with a null handle instead of a drawing.
+    ends_null: bool,
+    /// How many sessions X-Plane was asked to open, so "refused before the call" is a count.
+    began: usize,
+    /// The handle each `XPLMEndRetainedDrawing` answered with; `0` for a null.
+    ended: Vec<usize>,
+    /// The handle of each `XPLMDrawRetained` call, in call order.
+    replayed: Vec<usize>,
+    /// The handle of each `XPLMDestroyRetainedDrawing` call, in call order.
+    destroyed: Vec<usize>,
+}
+
+impl RetainedStubs {
+    const fn empty() -> Self {
+        RetainedStubs {
+            ends_null: false,
+            began: 0,
+            ended: Vec::new(),
+            replayed: Vec::new(),
+            destroyed: Vec::new(),
+        }
+    }
+}
+
+static RETAINED: Mutex<RetainedStubs> = Mutex::new(RetainedStubs::empty());
+/// Handles handed out for finished recordings, so two recordings are two different drawings.
+static NEXT_RETAINED_HANDLE: AtomicUsize = AtomicUsize::new(0xA000);
+
+fn retained() -> MutexGuard<'static, RetainedStubs> {
+    record(&RETAINED)
+}
+
+/// Scripts `XPLMEndRetainedDrawing` to answer no drawing at all.
+fn script_ends_null() {
+    retained().ends_null = true;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMBeginRetainedDrawing() {
+    saw("XPLMBeginRetainedDrawing");
+    retained().began += 1;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMEndRetainedDrawing() -> *mut c_void {
+    saw("XPLMEndRetainedDrawing");
+    if retained().ends_null {
+        retained().ended.push(0);
+        return std::ptr::null_mut();
+    }
+    let handle = NEXT_RETAINED_HANDLE.fetch_add(1, Ordering::Relaxed) as *mut c_void;
+    retained().ended.push(handle as usize);
+    handle
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMDrawRetained(drawing: *mut c_void) {
+    saw("XPLMDrawRetained");
+    retained().replayed.push(drawing as usize);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn XPLMDestroyRetainedDrawing(drawing: *mut c_void) {
+    saw("XPLMDestroyRetainedDrawing");
+    retained().destroyed.push(drawing as usize);
 }
 
 // ---- Fixtures ---------------------------------------------------------
@@ -4177,6 +4251,22 @@ fn every_surface_instantiation_has_the_layout_a_phase_change_needs() {
         std::mem::align_of::<GraphicsContext<'_, Rotated, MaskSetup>>(),
         root.1
     );
+    assert_eq!(
+        std::mem::size_of::<GraphicsContext<'_, Unrotated, Recording>>(),
+        root.0
+    );
+    assert_eq!(
+        std::mem::align_of::<GraphicsContext<'_, Unrotated, Recording>>(),
+        root.1
+    );
+    assert_eq!(
+        std::mem::size_of::<GraphicsContext<'_, Rotated, Recording>>(),
+        root.0
+    );
+    assert_eq!(
+        std::mem::align_of::<GraphicsContext<'_, Rotated, Recording>>(),
+        root.1
+    );
 }
 
 // ---- Touch zones --------------------------------------------------------
@@ -4360,5 +4450,644 @@ fn an_inverted_zone_is_passed_through() {
         zones()[0].edges,
         (80, 10, 20, 60),
         "left is greater than right and bottom greater than top, and both arrive as written"
+    );
+}
+
+// ---- Retained drawing --------------------------------------------------
+
+/// The simplest recording that can be made, for the tests about the session rather than about what
+/// it contains.
+fn stub_recording() -> RetainedDrawing<PlaceUnrotated> {
+    RetainedDrawing::record(|g| {
+        g.polygon(Color::WHITE, &QUAD);
+    })
+    .expect("the stub answers a handle for a finished recording")
+}
+
+/// The handle the last finished recording was given.
+fn recording_handle() -> usize {
+    *retained()
+        .ended
+        .last()
+        .expect("a recording was closed by the stub")
+}
+
+#[test]
+fn a_recording_brackets_its_body_with_x_planes_pair() {
+    let _guard = serialized();
+    reset();
+
+    let drawing = stub_recording();
+
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMBeginRetainedDrawing",
+            "XPLMPolygon",
+            "XPLMEndRetainedDrawing"
+        ],
+        "the session opens, the body reaches X-Plane inside it, and the pair closes"
+    );
+    assert_eq!(retained().began, 1, "one session for one recording");
+    assert!(
+        retained().destroyed.is_empty(),
+        "a recording nobody has dropped is not released"
+    );
+
+    let handle = recording_handle();
+    drop(drawing);
+    assert_eq!(
+        retained().destroyed,
+        vec![handle],
+        "released exactly once, as the same handle the session answered with"
+    );
+}
+
+#[test]
+fn a_nested_recording_is_refused_before_x_plane_is_asked() {
+    let _guard = serialized();
+    reset();
+
+    let refused = Cell::new(false);
+    let inner_ran = Cell::new(false);
+    let _outer = RetainedDrawing::record(|g| {
+        match RetainedDrawing::record_rotatable(|_| {
+            inner_ran.set(true);
+        }) {
+            Err(RecordingError::RecordingNested) => refused.set(true),
+            other => panic!("a nested recording answered {other:?}"),
+        }
+        g.polygon(Color::WHITE, &QUAD);
+    })
+    .expect("the outer session was never nested from its own point of view");
+
+    assert!(refused.get(), "the inner attempt got the one named answer");
+    assert!(
+        !inner_ran.get(),
+        "`Err` means as if the call had not been made: its body never ran"
+    );
+    assert_eq!(
+        retained().began,
+        1,
+        "the refused attempt never reached X-Plane"
+    );
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMBeginRetainedDrawing",
+            "XPLMPolygon",
+            "XPLMEndRetainedDrawing"
+        ],
+        "nothing the inner body would have drawn is in the log either"
+    );
+}
+
+#[test]
+fn the_two_flavors_share_the_one_nesting_answer() {
+    let _guard = serialized();
+    reset();
+
+    // The other direction, and the same flag answers it: recording may be entered twice by
+    // accident through either door, because neither takes a surface to watch.
+    let refused = Cell::new(false);
+    let _outer = RetainedDrawing::record_rotatable(|g| {
+        if matches!(
+            RetainedDrawing::record(|_| ()),
+            Err(RecordingError::RecordingNested)
+        ) {
+            refused.set(true);
+        }
+        g.polygon(Color::WHITE, &QUAD);
+    })
+    .expect("the outer rotatable session opened");
+
+    assert!(
+        refused.get(),
+        "a permissive session nested in a rotatable one is refused"
+    );
+    assert_eq!(retained().began, 1);
+
+    let _second = stub_recording();
+    assert_eq!(
+        retained().began,
+        2,
+        "and the flag is free once a session is closed, so recordings may follow one another"
+    );
+}
+
+#[test]
+fn a_failing_body_leaves_no_session_and_no_half_built_drawing() {
+    let _guard = serialized();
+    reset();
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("the sheet could not be decoded")]
+    struct SheetError;
+
+    let error = RetainedDrawing::try_record(|g| {
+        g.polygon(Color::WHITE, &QUAD);
+        Err(SheetError)
+    })
+    .expect_err("the body said no");
+
+    assert!(
+        matches!(error, RecordingError::ClosureFailed(SheetError)),
+        "the plugin's own error arrives as itself: {error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "the recording closure failed: the sheet could not be decoded",
+        "one line, with the body's reason in it, because that is what reaches Log.txt"
+    );
+    assert_eq!(
+        std::error::Error::source(&error)
+            .expect("the body's error is the source")
+            .to_string(),
+        "the sheet could not be decoded",
+        "and a caller that walks the chain finds the same reason"
+    );
+
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMBeginRetainedDrawing",
+            "XPLMPolygon",
+            "XPLMEndRetainedDrawing",
+            "XPLMDestroyRetainedDrawing"
+        ],
+        "the session is closed and what X-Plane built out of an unfinished body is released, \
+         before the failure propagates"
+    );
+    // The stub lock is not reentrant, so the script is read once and then compared.
+    let answered = retained().ended.clone();
+    assert_eq!(
+        retained().destroyed,
+        answered,
+        "the handle destroyed is the handle the session answered with"
+    );
+
+    let _again = stub_recording();
+    assert_eq!(
+        retained().began,
+        2,
+        "a failed recording leaves nothing wedged open"
+    );
+}
+
+/// The nesting flag is process-wide and does not care which door was used: a plain body, a
+/// fallible body and the rotatable flavor all get the same answer from inside a session.
+#[test]
+fn every_recording_form_answers_nesting_the_same_way() {
+    let _guard = serialized();
+    reset();
+
+    let answers = Cell::new(0);
+    let _outer = RetainedDrawing::try_record(|g| -> Result<(), Error> {
+        if matches!(
+            RetainedDrawing::record(|_| ()),
+            Err(RecordingError::RecordingNested)
+        ) {
+            answers.set(answers.get() + 1);
+        }
+        if matches!(
+            RetainedDrawing::try_record(|_| Ok::<(), Error>(())),
+            Err(RecordingError::RecordingNested)
+        ) {
+            answers.set(answers.get() + 1);
+        }
+        if matches!(
+            RetainedDrawing::try_record_rotatable(|_| Ok::<(), Error>(())),
+            Err(RecordingError::RecordingNested)
+        ) {
+            answers.set(answers.get() + 1);
+        }
+        g.polygon(Color::WHITE, &QUAD);
+        Ok(())
+    })
+    .expect("the outer session opened");
+
+    assert_eq!(
+        answers.get(),
+        3,
+        "all three nested attempts were refused, and none of them reached X-Plane"
+    );
+    assert_eq!(
+        retained().began,
+        1,
+        "one session for the outer recording, and nothing for the refused attempts"
+    );
+}
+
+/// A panic is the other way out of a body, and it cannot leave the session open either: X-Plane
+/// reports a session left open and discards the drawing, so the handle it would have answered is
+/// nobody's to release.
+#[test]
+fn the_session_is_closed_when_the_body_panics() {
+    let _guard = serialized();
+    reset();
+
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        RetainedDrawing::record(|g| {
+            g.polygon(Color::WHITE, &QUAD);
+            panic!("a recording body blew up")
+        })
+    }));
+
+    assert!(unwound.is_err(), "the panic is the caller's to see");
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMBeginRetainedDrawing",
+            "XPLMPolygon",
+            "XPLMEndRetainedDrawing",
+            "XPLMDestroyRetainedDrawing"
+        ]
+    );
+    let answered = retained().ended.clone();
+    assert_eq!(retained().destroyed, answered);
+
+    let _again = stub_recording();
+    assert_eq!(
+        retained().began,
+        2,
+        "one unwind does not disable recording for the rest of the session"
+    );
+}
+
+#[test]
+fn a_null_answer_refuses_the_drawing_it_could_not_build() {
+    let _guard = serialized();
+    reset();
+
+    script_ends_null();
+    let error = RetainedDrawing::record(|g| {
+        g.polygon(Color::WHITE, &QUAD);
+    })
+    .expect_err("the stub was scripted to answer no drawing");
+
+    assert!(matches!(error, RecordingError::CreationFailed), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "XPLMEndRetainedDrawing returned no drawing"
+    );
+    assert!(
+        retained().destroyed.is_empty(),
+        "a null is not a handle, so there is nothing to release and no null to hand X-Plane later"
+    );
+
+    retained().ends_null = false;
+    let _again = stub_recording();
+    assert_eq!(
+        retained().began,
+        2,
+        "and the refusal costs the plugin no wedged session"
+    );
+}
+
+/// Replaying a recording while another recording is in progress is the composition X-Plane's
+/// capture rule describes, so it is not refused. The outer recording then holds the inner one,
+/// which also gives the destroy order X-Plane asks for.
+#[test]
+fn replaying_while_recording_is_composition_not_nesting() {
+    let _guard = serialized();
+    reset();
+
+    let inner = Rc::new(
+        RetainedDrawing::record_rotatable(|g| {
+            g.polygon(Color::WHITE, &QUAD);
+        })
+        .expect("the inner recording"),
+    );
+    let inner_handle = recording_handle();
+
+    reset();
+    let outer = RetainedDrawing::record(|g| {
+        g.draw_retained(&inner);
+    })
+    .expect("a replay inside a session is not a nested session");
+    let outer_handle = recording_handle();
+
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMBeginRetainedDrawing",
+            "XPLMDrawRetained",
+            "XPLMEndRetainedDrawing"
+        ],
+        "the inner recording replays inside the outer session, which is how a recorded widget \
+         gets composed into a bigger one"
+    );
+    assert_eq!(
+        Rc::strong_count(&inner),
+        2,
+        "the outer recording holds the inner, not only this test"
+    );
+
+    drop(inner);
+    assert!(
+        retained().destroyed.is_empty(),
+        "the inner drawing is still referenced by the outer one, so it cannot go yet"
+    );
+
+    drop(outer);
+    assert_eq!(
+        retained().destroyed,
+        vec![outer_handle, inner_handle],
+        "a recording that has another drawn into it is destroyed first, which is X-Plane's order"
+    );
+}
+
+/// X-Plane has no line-cap stack, so this crate keeps one. Inside a recording the restore belongs
+/// in the recording, so it is captured while the session is still open instead of changing the
+/// state around it.
+#[test]
+fn a_cap_changed_while_recording_is_written_back_inside_the_session() {
+    let _guard = serialized();
+    reset();
+
+    let _drawing = RetainedDrawing::record(|g| {
+        g.set_line_cap(LineCap::Round);
+        assert_eq!(
+            g.line_cap(),
+            LineCap::Round,
+            "and readable back from inside the body"
+        );
+    })
+    .expect("the recording");
+
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMBeginRetainedDrawing",
+            "XPLMSetLineCap",
+            "XPLMSetLineCap",
+            "XPLMEndRetainedDrawing"
+        ],
+        "the change and this crate's restore are both inside the session"
+    );
+    assert_eq!(
+        *record(&LAST_CAP),
+        Some(xplm_sys::xplm_LineCapButt as i32),
+        "so the last thing the session captured puts the cap back, and replaying leaves it as it \
+         found it"
+    );
+}
+
+#[test]
+fn a_recording_replays_as_the_handle_xplane_answered() {
+    let _guard = serialized();
+    reset();
+
+    let drawing = Rc::new(stub_recording());
+    let handle = recording_handle();
+    reset();
+
+    let mut surface = root();
+    surface.draw_retained(&drawing);
+
+    assert_eq!(calls(), vec!["XPLMDrawRetained"], "replay costs one call");
+    assert_eq!(
+        retained().replayed,
+        vec![handle],
+        "and X-Plane is asked for the drawing by the handle its session answered with"
+    );
+}
+
+/// Placing a recording by a rotation, which is the case the marker axis exists for: a body recorded
+/// without the clip commands can be replayed on a `Rotated` surface.
+#[test]
+fn a_rotatable_recording_replays_under_a_rotation() {
+    let _guard = serialized();
+    reset();
+
+    let needle = Rc::new(
+        RetainedDrawing::record_rotatable(|g| {
+            g.polygon(Color::WHITE, &QUAD);
+        })
+        .expect("the rotatable recording"),
+    );
+    let handle = recording_handle();
+    reset();
+
+    let mut surface = root();
+    surface
+        .transform()
+        .rotate(Point::from_xy(10.0, 20.0), 30.0)
+        .expect("finite rotation")
+        .perform(|inner| inner.draw_retained(&needle));
+
+    assert_eq!(
+        calls(),
+        vec![
+            "XPLMTransformPush",
+            "XPLMTransformRotate",
+            "XPLMDrawRetained",
+            "XPLMTransformPop"
+        ],
+        "the scope does nothing but place the recording, and the replay happens inside it"
+    );
+    assert_eq!(retained().replayed, vec![handle]);
+}
+
+// ---- What a recording captures -----------------------------------------
+
+/// A font and an atlas are drawn with inside a recording, and then released by the plugin.
+#[test]
+fn a_recording_holds_every_resource_its_body_drew_with() {
+    let _guard = serialized();
+    reset();
+
+    let font = Rc::new(stub_font());
+    let font_handle = font_handle();
+    let (atlas, atlas_handle) = baked_atlas();
+    let label = TextDrawParams {
+        font: Rc::clone(&font),
+        color: Color::WHITE,
+        size: 16.0,
+    };
+
+    let drawing = RetainedDrawing::try_record(|g| -> Result<(), Error> {
+        g.draw_image(&atlas, 0, Color::WHITE, Point::from_xy(4.0, 4.0));
+        g.draw_text(
+            &label,
+            Point::from_xy(8.0, 30.0),
+            "IAS",
+            Justification::Left,
+        )?;
+        Ok(())
+    })
+    .expect("a recording that draws with both resources");
+
+    assert_eq!(
+        Rc::strong_count(&label.font),
+        3,
+        "this test's handle, the params it is drawn from, and the recording"
+    );
+    assert_eq!(
+        Rc::strong_count(&atlas),
+        2,
+        "this test's handle and the recording"
+    );
+
+    // The plugin's own handles go first, which is the case X-Plane's capture rule calls undefined
+    // behavior and which is why these parameters are shared handles at all.
+    drop(font);
+    drop(atlas);
+    drop(label);
+    assert!(
+        fonts().destroyed.is_empty() && atlases().destroyed.is_empty(),
+        "the recording was drawn with both, so neither can be released while it lives"
+    );
+
+    drop(drawing);
+    assert_eq!(fonts().destroyed, vec![font_handle]);
+    assert_eq!(atlases().destroyed, vec![atlas_handle]);
+    let released = calls()
+        .into_iter()
+        .filter(|call| call.starts_with("XPLMDestroy"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        released,
+        vec![
+            "XPLMDestroyRetainedDrawing",
+            "XPLMDestroyTextureAtlas",
+            "XPLMDestroyFont"
+        ],
+        "the recording is released before the resources it referred to, which is the direction \
+         the capture rule needs"
+    );
+}
+
+/// The capture list deduplicates: a label loop can draw with one font hundreds of times, and the
+/// capture rule only needs that font to stay alive.
+#[test]
+fn one_resource_drawn_two_hundred_times_is_held_once() {
+    let _guard = serialized();
+    reset();
+
+    let font = Rc::new(stub_font());
+    let label = TextDrawParams {
+        font: Rc::clone(&font),
+        color: Color::WHITE,
+        size: 12.0,
+    };
+
+    let drawing = RetainedDrawing::try_record(|g| -> Result<(), Error> {
+        for row in 0..200 {
+            let at = Point::from_xy(6.0, 6.0 + row as f32);
+            g.draw_text(&label, at, "0", Justification::Left)?;
+        }
+        Ok(())
+    })
+    .expect("two hundred draws with one font");
+
+    assert_eq!(
+        Rc::strong_count(&label.font),
+        3,
+        "the list deduplicates by identity, so a busy readout holds one reference rather than one \
+         per glyph"
+    );
+    let handle = font_handle();
+    drop(label);
+    drop(font);
+    assert!(
+        fonts().destroyed.is_empty(),
+        "the recording is the only thing left holding the font, which is the whole point"
+    );
+    drop(drawing);
+    assert_eq!(
+        fonts().destroyed,
+        vec![handle],
+        "released once, as the one font it was"
+    );
+}
+
+/// The other side of identity: two distinct fonts are two resources, even when they differ only in
+/// face.
+#[test]
+fn two_fonts_are_two_references() {
+    let _guard = serialized();
+    reset();
+
+    let first = Rc::new(stub_font());
+    let second = Rc::new(stub_font());
+    let created = fonts().created.clone();
+    let (first_handle, second_handle) = (created[0], created[1]);
+
+    let drawing = RetainedDrawing::try_record(|g| -> Result<(), Error> {
+        for font in [Rc::clone(&first), Rc::clone(&second)] {
+            let label = TextDrawParams {
+                font,
+                color: Color::WHITE,
+                size: 12.0,
+            };
+            g.draw_text(&label, Point::from_xy(0.0, 0.0), "A", Justification::Left)?;
+        }
+        Ok(())
+    })
+    .expect("a body that draws with both fonts");
+
+    assert_eq!(Rc::strong_count(&first), 2, "this test and the recording");
+    assert_eq!(Rc::strong_count(&second), 2);
+    assert_ne!(
+        first_handle, second_handle,
+        "two distinct fonts, so two references"
+    );
+
+    drop(first);
+    drop(second);
+    assert!(
+        fonts().destroyed.is_empty(),
+        "both are still referenced by the recording, so neither can go"
+    );
+
+    drop(drawing);
+    assert_eq!(
+        fonts().destroyed,
+        vec![first_handle, second_handle],
+        "both released, and each exactly once"
+    );
+}
+
+/// And nothing at all outside a recording: the phase that cannot be replayed later keeps no
+/// references, allocates nothing, and leaves the plugin's own count alone.
+#[test]
+fn drawing_outside_a_recording_holds_nothing() {
+    let _guard = serialized();
+    reset();
+
+    let font = Rc::new(stub_font());
+    let label = TextDrawParams {
+        font: Rc::clone(&font),
+        color: Color::WHITE,
+        size: 12.0,
+    };
+    drop(font);
+    let (atlas, _) = baked_atlas();
+    assert_eq!(Rc::strong_count(&label.font), 1);
+    assert_eq!(Rc::strong_count(&atlas), 1);
+    reset();
+
+    let mut surface = root();
+    surface.draw_image(&atlas, 0, Color::WHITE, Point::from_xy(4.0, 4.0));
+    surface
+        .draw_text(
+            &label,
+            Point::from_xy(8.0, 30.0),
+            "IAS",
+            Justification::Left,
+        )
+        .expect("a caption without a NUL in it");
+
+    assert_eq!(
+        Rc::strong_count(&label.font),
+        1,
+        "a draw that renders now has nothing to outlive, so nothing is counted"
+    );
+    assert_eq!(Rc::strong_count(&atlas), 1);
+    assert_eq!(
+        calls(),
+        vec!["XPLMTextureAtlasDrawAt", "XPLMFontDrawString"],
+        "the draws themselves happened - it is only the holding that did not"
     );
 }

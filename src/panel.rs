@@ -126,6 +126,11 @@
 //! the handler is thread-safe, so it can be done while the device is being wired up from anywhere,
 //! and every call to it is main-thread and inside the coordinate space of the frame that declared
 //! the zone it fires for.
+//!
+//! A [`RetainedDrawing`](crate::panel::RetainedDrawing) follows the fonts and atlases it was drawn
+//! from: making one is allowed anywhere the creates are, including a flight loop or
+//! [`Plugin::start`](crate::plugin::Plugin::start), and replaying one is a draw call like any
+//! other.
 
 use std::mem;
 use std::os::raw::c_int;
@@ -134,6 +139,7 @@ mod atlas;
 mod context;
 mod fonts;
 mod primitives;
+mod retained;
 mod stencil;
 mod texture_source;
 mod touch;
@@ -144,9 +150,12 @@ pub use atlas::{
     Unbaked,
 };
 pub use context::{
-    ClipTarget, Drawing, GraphicsContext, MaskSetup, Phase, Rotated, Rotation, Unrotated,
+    ClipTarget, Drawing, GraphicsContext, MaskSetup, Phase, Recording, Rotated, Rotation, Unrotated,
 };
 pub use fonts::{CharSet, Font, FontMetrics, Justification, TextDrawParams};
+pub use retained::{
+    Anywhere, PlaceUnrotated, RecordingError, ReplayMarker, ReplayableAt, RetainedDrawing,
+};
 pub use texture_source::TextureSource;
 pub use touch::{MouseButton, TouchEvent, TouchHandler, TouchZone, TouchZoneKind};
 pub use transform::{GraphicsTransform, TransformError};

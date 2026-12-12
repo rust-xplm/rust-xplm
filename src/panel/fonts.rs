@@ -374,6 +374,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
         just: Justification,
     ) -> Result<(), Error> {
         let text = CString::new(text)?;
+        self.report_resource(&params.font);
         unsafe {
             xplm_sys::XPLMFontDrawString(
                 params.font.handle.as_ptr(),
@@ -404,6 +405,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
         just: Justification,
     ) -> Result<(), Error> {
         let text = CString::new(text)?;
+        self.report_resource(&params.font);
         unsafe {
             xplm_sys::XPLMFontDrawStringFixedSpacing(
                 params.font.handle.as_ptr(),
@@ -441,6 +443,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
             value: wrap_width as u64,
         })?;
         let text = CString::new(text)?;
+        self.report_resource(&params.font);
         unsafe {
             xplm_sys::XPLMFontDrawStringWordWrapped(
                 params.font.handle.as_ptr(),
@@ -475,6 +478,7 @@ impl<R: Rotation, P: Phase> GraphicsContext<'_, R, P> {
         just: Justification,
     ) -> Result<(), Error> {
         let text = CString::new(text)?;
+        self.report_resource(&params.font);
         unsafe {
             xplm_sys::XPLMFontDrawStringRotated(
                 params.font.handle.as_ptr(),

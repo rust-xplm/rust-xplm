@@ -1,13 +1,15 @@
 //! A device this plugin creates and draws with the 4.4 panel-graphics toolkit: no OpenGL
 //! anywhere, and no drawing surface outside the callback that paints it.
 //!
-//! Five shapes to take away. Every command goes through the `GraphicsContext` the hook was
+//! Six shapes to take away. Every command goes through the `GraphicsContext` the hook was
 //! handed; a state change is a scope rather than a pair of calls, so an early `return`
 //! cannot leave a clip set for the rest of the panel; a rotation costs the commands that
 //! need an axis-aligned rectangle, which is why the clipped instrument is drawn *before*
-//! the needle turns; and the font and the atlas are built at start-up, so the draw callback
-//! only paints - art is decoded once, and the atlas that holds it is baked before the first
-//! frame asks for an icon.
+//! the needle turns; the font and the atlas are built at start-up, so the draw callback only
+//! paints - art is decoded once, and the atlas that holds it is baked before the first frame
+//! asks for an icon; the caption is a retained recording, made outside any callback and
+//! replayed as one call; and a press arrives through a touch zone the same frame declares,
+//! whose answer is the only way the button can show itself held.
 extern crate xplm;
 
 use std::cell::Cell;
@@ -21,8 +23,9 @@ use xplm::command::{Command, CommandHandler, OwnedCommand};
 use xplm::geometry::{Point, Rect, Size};
 use xplm::panel::{
     CharSet, Color, Error, Font, GraphicsContext, ImageIndex, ImagePlacement, Justification,
-    LineCap, TextDrawParams, TextureAtlas, TextureAtlasBaked, TextureSource, TextureVertex,
-    TouchEvent, TouchZone, TouchZoneKind, Unrotated, Vertex, VertexColor,
+    LineCap, PlaceUnrotated, RetainedDrawing, TextDrawParams, TextureAtlas, TextureAtlasBaked,
+    TextureSource, TextureVertex, TouchEvent, TouchZone, TouchZoneKind, Unrotated, Vertex,
+    VertexColor,
 };
 use xplm::plugin::{Plugin, PluginInfo};
 use xplm::window::MouseAction;
@@ -52,6 +55,9 @@ const FACES: &[&str] = &[
 /// more than a handful of zones numbers them and matches in its handler; one zone still does the
 /// same, because the number is how X-Plane tells a handler which zone fired.
 const NUDGE_ZONE: i32 = 1;
+
+/// The caption above the case. It is trimmed to the case's width once, in the recording below.
+const TITLE: &str = "ATTITUDE INDICATOR";
 
 /// The advisory line, long enough to need the wrap and the measurement below it.
 const ADVISORY: &str = "ATTITUDE AND HEADING ADVISORY - CROSS CHECK THE STANDBY INSTRUMENTS";
@@ -345,6 +351,44 @@ fn load_atlas() -> Result<Art, Error> {
     })
 }
 
+/// The caption, recorded once at start-up and replayed every frame after that.
+///
+/// X-Plane allows recording from anywhere, including outside a draw callback, and start-up is where
+/// this plugin has the font. `fit_forward` runs inside the recording body, so the measurement that
+/// trims the string to the case's width also happens once: a frame spends one call on the caption
+/// instead of a measurement and a draw.
+///
+/// `try_record` is used rather than `try_record_rotatable` because the caption is replayed at the
+/// top level of a frame that has all of its clip commands. The recording holds the font, so the
+/// readout and the advisory line can keep drawing with the same font independently of it.
+///
+/// Returns `None` only if recording itself failed, in which case the caption is missing. That
+/// matches how a font that could not be created is handled: an instrument with no caption is still
+/// an instrument.
+fn record_title(font: &Rc<Font>) -> Option<Rc<RetainedDrawing<PlaceUnrotated>>> {
+    let caption = TextDrawParams {
+        font: Rc::clone(font),
+        color: Color::rgba(0.85, 0.9, 1.0, 1.0),
+        size: 14.0,
+    };
+    match RetainedDrawing::try_record(|g| {
+        // `fit_forward` answers a `usize`, so the answer indexes the very string it measured.
+        let keep = font.fit_forward(caption.size, TITLE, 200.0)?;
+        g.draw_text(
+            &caption,
+            Point::from_xy(28.0, 226.0),
+            &TITLE[..keep],
+            Justification::Left,
+        )
+    }) {
+        Ok(drawing) => Some(Rc::new(drawing)),
+        Err(error) => {
+            debugln!("[panel_g1000] no caption recording: {error}");
+            None
+        }
+    }
+}
+
 /// The device's state. A delegate has no way back to the handle that owns it, so what a
 /// command handler and a draw hook both need is shared explicitly.
 struct Attitude {
@@ -355,6 +399,8 @@ struct Attitude {
     /// Likewise for the art: with no atlas the case is filled with a polygon and the readout has
     /// no lamp beside it, which is still an instrument.
     art: Option<Art>,
+    /// The caption as a recording, replayed by one call per frame. See `record_title`.
+    title: Option<Rc<RetainedDrawing<PlaceUnrotated>>>,
 }
 
 impl PanelDraw for Attitude {
@@ -561,16 +607,11 @@ impl Attitude {
         readout.size = 30.0;
         readout.color = Color::rgba(1.0, 0.75, 0.0, 1.0);
 
-        // A caption trimmed to the width of the case. `fit_forward` answers a `usize`, so
-        // the answer indexes the very string it was measured from.
-        let title = "ATTITUDE INDICATOR";
-        let keep = font.fit_forward(caption.size, title, 200.0)?;
-        g.draw_text(
-            &caption,
-            Point::from_xy(28.0, 226.0),
-            &title[..keep],
-            Justification::Left,
-        )?;
+        // The caption, replayed. The recording was made at start-up, so this frame does not
+        // measure the string again.
+        if let Some(title) = self.title.as_ref() {
+            g.draw_retained(title);
+        }
 
         // The value: fixed spacing, so the digits cannot shift as they change, and measured
         // first so it sits against the right edge of the case instead of past it.
@@ -666,6 +707,9 @@ impl Plugin for PanelPlugin {
                 None
             }
         };
+        // Recorded here, outside any draw callback, because the caption is the one part of this
+        // frame that never changes.
+        let title = font.as_ref().and_then(record_title);
 
         let device = Rc::new(Avionics::create_panel_graphics(
             &ScreenCreateOptions {
@@ -683,6 +727,7 @@ impl Plugin for PanelPlugin {
                 degrees: Rc::clone(&degrees),
                 font,
                 art,
+                title,
             },
         )?);
         debugln!(
