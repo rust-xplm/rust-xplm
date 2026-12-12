@@ -46,7 +46,7 @@
 
 use super::*;
 use crate::command::Command;
-use crate::geometry::{Point, Rect, Size};
+use crate::geometry::{GeoPos2, Point, Rect, Size};
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::num::NonZeroU32;
@@ -56,8 +56,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-// The synthetic-vision family's tests, with the stubs they drive. The other families stay above
-// for now; each moves out the same way when its own turn comes.
+// The map-display and synthetic-vision families' tests, with the stubs they drive. The other
+// families stay above for now; each moves out the same way when its own turn comes.
+mod map_display;
 mod svt;
 
 // ---- FFI stubs -------------------------------------------------------
@@ -125,6 +126,7 @@ fn reset() {
     *record(&TOUCH) = TouchStubs::empty();
     *record(&RETAINED) = RetainedStubs::empty();
     svt::clear();
+    map_display::clear();
 }
 
 /// Records that a symbol was called, by name.

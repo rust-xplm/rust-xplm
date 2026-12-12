@@ -132,8 +132,10 @@
 //! [`Plugin::start`](crate::plugin::Plugin::start), and replaying one is a draw call like any
 //! other.
 //!
-//! An [`SvtDisplay`](crate::panel::SvtDisplay) splits the same way: it is created at start-up,
-//! where it begins loading terrain tiles, and drawn from a callback.
+//! An [`SvtDisplay`](crate::panel::SvtDisplay) and a [`MapDisplay`](crate::panel::MapDisplay)
+//! split the same way: created at start-up, where each begins loading terrain tiles, and drawn from
+//! a callback. A map adds a third kind of call - its projection and scale queries are valid outside
+//! a callback, from a click handler or a flight loop - so they are methods on the display.
 
 use std::mem;
 use std::os::raw::c_int;
@@ -141,6 +143,7 @@ use std::os::raw::c_int;
 mod atlas;
 mod context;
 mod fonts;
+mod map_display;
 mod primitives;
 mod retained;
 mod stencil;
@@ -157,6 +160,10 @@ pub use context::{
     ClipTarget, Drawing, GraphicsContext, MaskSetup, Phase, Recording, Rotated, Rotation, Unrotated,
 };
 pub use fonts::{CharSet, Font, FontMetrics, Justification, TextDrawParams};
+pub use map_display::{
+    EgpwsStyle, MapCustomData, MapDisplay, MapDrawInfo, MapLayers, MapOptions, MapOrientation,
+    MapOverlay, MapRose,
+};
 pub use retained::{
     Anywhere, PlaceUnrotated, RecordingError, ReplayMarker, ReplayableAt, RetainedDrawing,
 };
@@ -231,6 +238,19 @@ pub enum Error {
         argument: &'static str,
         /// The value that could not be used.
         value: f32,
+    },
+
+    /// A map's scale pair that cannot describe a view. The rose radius and the range are the same
+    /// distance twice, so a zero on either side leaves the world-to-panel conversion nothing to
+    /// divide by. A range of zero nautical miles puts every place on earth the same distance from
+    /// the map's center. A `NaN` or an infinity is not a distance at all. Checked where the pair is
+    /// built, because a draw has nothing to report with.
+    #[error("a map's rose must be more than zero both ways: got {radius_px} px for {range_nm} nm")]
+    BadRose {
+        /// The pixel radius that was refused.
+        radius_px: i32,
+        /// The range in nautical miles that was refused.
+        range_nm: f32,
     },
 
     /// The `XPLMTextureAtlasAddImage` family answered -1: "the image could not be loaded",

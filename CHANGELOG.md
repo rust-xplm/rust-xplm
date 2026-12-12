@@ -215,6 +215,37 @@
   refuses only what an `f32` cannot represent rather than what is not a place on earth, and with
   `uom_conv` a `GeoPos2<Angle<SI<V>, V>>` in both directions, read and written in degrees.
 
+* Added `xplm::panel::MapDisplay`, with `MapDrawInfo`, `MapLayers`, `MapOverlay`, `MapOptions`,
+  `MapCustomData`, `MapRose`, `MapOrientation` and `EgpwsStyle` (requires `xplm440`): X-Plane's
+  base map for a navigation display, drawn into a plugin's own avionics panel by
+  `GraphicsContext::draw_map`, with the four queries that place symbology on it. X-Plane's
+  `layers` is one bit field for nine layers and it warns that not all of them can be combined,
+  so the four that share the picture slot - NEXRAD, cloud tops, false-color IR and the EGPWS
+  overlay - are `MapOverlay`, where one is the most a view can carry, and the other five, which
+  X-Plane says may be OR'd, stay `MapLayers`. `MapOrientation::Custom` carries the heading
+  X-Plane reads for it, so the orientation and the rotation it selects are one value and not two
+  that can disagree. `project`, `unproject`, `scale_meter` and `north_heading` are methods on
+  the display rather than on the surface, because X-Plane says they need no drawing callback and
+  are "equally valid from a click handler or a flight loop"; `map_terrain_altitudes` is a
+  surface method, because that one is documented as reading what the last EGPWS draw showed. A
+  place travels as `GeoPos2`, from the commit before: `project` takes one, `unproject` answers
+  one, and so is the datum X-Plane keeps in two floats. Every query takes the same `MapDrawInfo`
+  and the same overrides as the draw it belongs to, which is what X-Plane asks for and the
+  reason both halves are cheap to keep in step. The pair that sets the scale - X-Plane's rose
+  radius and its range in nautical miles - is `MapRose`, built through a constructor that
+  refuses a zero, a negative or a non-finite half, because either half at zero leaves the
+  world-to-panel conversion nothing to divide by and a draw call has nothing to report back
+  with; `Error::BadRose` is the answer. `MapCustomData` has no `Default` for the same reason:
+  every field of a map view is the plugin's decision about what to show, and the ones that place
+  and scale it have no value worth defaulting to. Two answers turn X-Plane's sentinel into
+  `None` and one does not: a scale of zero and a failed `project` or `unproject` can only mean
+  no answer, while a north heading of zero is also the honest answer for a north-up map, so
+  reporting it as unloaded would be wrong half the time. Only X-Plane's documented 1 counts as
+  an answer, so a code this crate was not told about is none. Drawing obeys the same rule as a
+  synthetic-vision view - the map clips itself to an axis-aligned rectangle - so `draw_map` is
+  gated `Unrotated` and `ClipTarget` together, available in a recording and not under a
+  rotation.
+
 * Added `Avionics::set_mapped_to_vr`, `Avionics::is_mapped_to_vr` and `Avionics::bind_to`: the
   two things 4.4 lets a device this plugin created do that it will not do for X-Plane's own
   devices. One is to put the device's popup in a VR floating window, at the sizes it was created
