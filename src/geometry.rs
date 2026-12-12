@@ -9,9 +9,11 @@
 //! [`Vector3`](crate::geometry::Vector3) for a position, offset or direction in
 //! whatever local frame an API defines,
 //! [`EulerAngles`](crate::geometry::EulerAngles) for a heading/pitch/roll
-//! orientation, and [`GeoPos3`](crate::geometry::GeoPos3) for a
-//! latitude/longitude/elevation triple. [`crate::graphics`] converts between a
-//! local `Vector3` and a geographic `GeoPos3`.
+//! orientation, [`GeoPos3`](crate::geometry::GeoPos3) for a
+//! latitude/longitude/elevation triple, and
+//! [`GeoPos2`](crate::geometry::GeoPos2) for the same pair without an elevation,
+//! which is what a map projection or a waypoint is. [`crate::graphics`] converts
+//! between a local `Vector3` and a geographic `GeoPos3`.
 //!
 
 /// A 2-dimensional rectangle
@@ -551,7 +553,7 @@ impl TryFrom<GeoPos3<f64, f64>> for GeoPos3<f32, f32> {
     }
 }
 
-/// The per-component check used by all three narrowing conversions.
+/// The per-component check used by every narrowing conversion.
 fn narrow_to_f32(value: f64) -> Option<f32> {
     if !value.is_finite() || value.abs() > f64::from(f32::MAX) {
         return None;
@@ -559,6 +561,102 @@ fn narrow_to_f32(value: f64) -> Option<f32> {
     Some(value as f32)
 }
 
+/// A place on the surface of the Earth: latitude and longitude, no elevation.
+///
+/// Several APIs require a position with no elevation attached, such as a map
+/// projection, a waypoint, or a click turned back into a place. [`GeoPos3`]
+/// always carries an elevation, so those APIs would have to invent one. This
+/// type drops it.
+///
+/// # Units
+///
+/// If the type of `L` is `f32` or `f64`, the units are decimal degrees, which
+/// is what X-Plane expects. Widening `f32` to `f64` is lossless, so it is a
+/// [`From`]. Narrowing can lose the value, so it is a fallible [`TryFrom`].
+///
+/// With the `uom_conv` feature enabled, the pair converts to and from
+/// `GeoPos2<Angle<SI<f64>, f64>>`, whose components are angle quantities. The
+/// signatures, simplified:
+///
+/// ```ignore
+/// impl<V> From<GeoPos2<V>> for GeoPos2<Angle<SI<V>, V>> { ... }
+/// impl<V> From<GeoPos2<Angle<SI<V>, V>>> for GeoPos2<V> { ... }
+/// ```
+#[derive(Debug, Copy, Clone, Default, PartialEq)]
+pub struct GeoPos2<L> {
+    /// The latitude, in decimal degrees when `L` is a plain float
+    pub latitude: L,
+    /// The longitude, in decimal degrees when `L` is a plain float
+    pub longitude: L,
+}
+
+impl<L> GeoPos2<L> {
+    /// Creates a GeoPos2 from its lat and lon components
+    pub fn new(latitude: L, longitude: L) -> Self {
+        Self {
+            latitude,
+            longitude,
+        }
+    }
+
+    /// Consumes this position and returns its latitude and longitude components
+    pub fn into_tuple(self) -> (L, L) {
+        (self.latitude, self.longitude)
+    }
+}
+
+impl<L> From<(L, L)> for GeoPos2<L> {
+    /// Converts a (latitude, longitude) pair into a position
+    fn from((latitude, longitude): (L, L)) -> Self {
+        GeoPos2::new(latitude, longitude)
+    }
+}
+
+/// Widens a surface position from `f32` to `f64` components. The widening is
+/// lossless, so it is a `From`. The reverse direction below is the fallible
+/// one.
+impl From<GeoPos2<f32>> for GeoPos2<f64> {
+    fn from(value: GeoPos2<f32>) -> Self {
+        Self {
+            latitude: f64::from(value.latitude),
+            longitude: f64::from(value.longitude),
+        }
+    }
+}
+
+/// Which component of a [`GeoPos2`] a narrowing conversion rejected.
+///
+/// Produced by `TryFrom<GeoPos2<f64>> for GeoPos2<f32>`; only the first
+/// offending component is reported.
+#[derive(thiserror::Error, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum GeoPos2PrecisionError {
+    /// The latitude is not a finite number an `f32` can represent.
+    #[error("latitude is not representable as an f32")]
+    Latitude,
+    /// The longitude is not a finite number an `f32` can represent.
+    #[error("longitude is not representable as an f32")]
+    Longitude,
+}
+
+/// Narrows a surface position from `f64` to `f32` components.
+///
+/// This is the rule [`GeoPos3`] uses: a component is rejected when it is not
+/// finite or when its magnitude exceeds [`f32::MAX`]. It checks
+/// representability, not geographic validity.
+impl TryFrom<GeoPos2<f64>> for GeoPos2<f32> {
+    type Error = GeoPos2PrecisionError;
+
+    fn try_from(value: GeoPos2<f64>) -> Result<Self, Self::Error> {
+        let GeoPos2 {
+            latitude,
+            longitude,
+        } = value;
+        Ok(GeoPos2 {
+            latitude: narrow_to_f32(latitude).ok_or(GeoPos2PrecisionError::Latitude)?,
+            longitude: narrow_to_f32(longitude).ok_or(GeoPos2PrecisionError::Longitude)?,
+        })
+    }
+}
 #[cfg(feature = "uom_conv")]
 use uom::si::{
     angle::{degree, Angle},
@@ -600,6 +698,39 @@ where
             latitude: value.latitude.get::<degree>(),
             longitude: value.longitude.get::<degree>(),
             elevation: value.elevation.get::<meter>(),
+        }
+    }
+}
+
+/// Interprets a plain `GeoPos2`'s degrees as `uom` angle quantities. Requires
+/// `uom_conv`.
+#[cfg(feature = "uom_conv")]
+impl<V> From<GeoPos2<V>> for GeoPos2<Angle<SI<V>, V>>
+where
+    V: num::Num + uom::Conversion<V, T = V>,
+    SI<V>: Units<V>,
+    degree: uom::Conversion<V, T = V>,
+{
+    fn from(value: GeoPos2<V>) -> Self {
+        Self {
+            latitude: Angle::new::<degree>(value.latitude),
+            longitude: Angle::new::<degree>(value.longitude),
+        }
+    }
+}
+
+/// Reduces a `uom`-typed `GeoPos2` back to raw degrees. Requires `uom_conv`.
+#[cfg(feature = "uom_conv")]
+impl<V> From<GeoPos2<Angle<SI<V>, V>>> for GeoPos2<V>
+where
+    V: num::Num + uom::Conversion<V, T = V>,
+    SI<V>: Units<V>,
+    degree: uom::Conversion<V, T = V>,
+{
+    fn from(value: GeoPos2<Angle<SI<V>, V>>) -> Self {
+        Self {
+            latitude: value.latitude.get::<degree>(),
+            longitude: value.longitude.get::<degree>(),
         }
     }
 }
@@ -859,6 +990,10 @@ mod tests {
         let (_, _, elevation) = p.into_tuple();
         assert_eq!(elevation.0, "elev");
 
+        let surface = GeoPos2::from((Opaque("lat"), Opaque("lon")));
+        let (latitude, _) = surface.into_tuple();
+        assert_eq!(latitude.0, "lat");
+
         let e = EulerAngles::from((Opaque("heading"), Opaque("pitch"), Opaque("roll")));
         assert_eq!(
             (e.heading.0, e.pitch.0, e.roll.0),
@@ -868,14 +1003,16 @@ mod tests {
 
     #[test]
     fn widening_is_lossless_for_every_shared_type() {
-        // One place to see that the three triples agree on what `From` means:
+        // One place to see that the shared types agree on what `From` means:
         // widening never fails and never changes the value.
         let v: Vector3<f64> = Vector3::new(0.5f32, -0.25, f32::MAX).into();
         let e: EulerAngles<f64> = EulerAngles::new(0.5f32, -0.25, f32::MAX).into();
         let p: GeoPos3<f64, f64> = GeoPos3::new(0.5f32, -0.25, f32::MAX).into();
+        let surface: GeoPos2<f64> = GeoPos2::new(0.5f32, -0.25).into();
         assert_eq!(v.into_tuple(), (0.5f64, -0.25, f64::from(f32::MAX)));
         assert_eq!(e.into_tuple(), (0.5f64, -0.25, f64::from(f32::MAX)));
         assert_eq!(p.into_tuple(), (0.5f64, -0.25, f64::from(f32::MAX)));
+        assert_eq!(surface.into_tuple(), (0.5f64, -0.25));
     }
 
     #[test]
@@ -982,6 +1119,102 @@ mod tests {
             GeoPos3::<f32, f32>::try_from(tiny).unwrap(),
             GeoPos3::new(0.0f32, 0.0, 0.0)
         );
+    }
+
+    #[test]
+    fn geopos2_new_and_default_map_the_components() {
+        let p = GeoPos2::new(47.45, -122.31);
+        assert_eq!((p.latitude, p.longitude), (47.45, -122.31));
+        assert_eq!(GeoPos2::<f64>::default(), GeoPos2::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn geopos2_converts_with_tuples() {
+        assert_eq!(GeoPos2::from((1.0f64, 2.0)), GeoPos2::new(1.0f64, 2.0));
+        // The component type is generic, so a position need not be a pair of
+        // floats at all. One parameter rather than `GeoPos3`'s two: latitude and
+        // longitude are the same quantity, so they are always the same type.
+        assert_eq!(GeoPos2::new(1i8, 2).into_tuple(), (1i8, 2i8));
+    }
+
+    #[test]
+    fn geopos2_widens_f32_to_f64_without_losing_bits() {
+        let narrow = GeoPos2::new(47.45f32, -122.31);
+        let wide: GeoPos2<f64> = narrow.into();
+        assert_eq!(
+            wide,
+            GeoPos2::new(f64::from(narrow.latitude), f64::from(narrow.longitude))
+        );
+        // And the fallible direction takes it back, because widening never
+        // produces something f32 cannot hold.
+        assert_eq!(GeoPos2::<f32>::try_from(wide).unwrap(), narrow);
+    }
+
+    #[test]
+    fn geopos2_narrows_representable_components() {
+        let wide = GeoPos2::new(47.450_001_f64, f64::from(f32::MAX));
+        let narrow = GeoPos2::<f32>::try_from(wide).expect("everything is in range");
+        assert_eq!(
+            narrow,
+            GeoPos2::new(wide.latitude as f32, wide.longitude as f32)
+        );
+        // The boundary itself passes: f32::MAX is exactly representable...
+        assert_eq!(narrow.longitude, f32::MAX);
+        // ...and a value too precise for f32 narrows instead of failing, because
+        // losing precision is not losing the place.
+        assert_ne!(f64::from(narrow.latitude), wide.latitude);
+    }
+
+    #[test]
+    fn geopos2_narrowing_rejects_unrepresentable_components() {
+        let out_of_range = f64::from(f32::MAX) * 2.0;
+        let bad_values = [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, out_of_range];
+
+        for bad in bad_values {
+            let latitude = GeoPos2::<f32>::try_from(GeoPos2::new(bad, 0.0));
+            assert_eq!(
+                latitude.err(),
+                Some(GeoPos2PrecisionError::Latitude),
+                "latitude {bad} should not narrow"
+            );
+
+            let longitude = GeoPos2::<f32>::try_from(GeoPos2::new(0.0, bad));
+            assert_eq!(
+                longitude.err(),
+                Some(GeoPos2PrecisionError::Longitude),
+                "longitude {bad} should not narrow"
+            );
+        }
+    }
+
+    #[test]
+    fn geopos2_narrowing_reports_the_first_offending_component() {
+        let wide = GeoPos2::new(47.45, f64::NAN);
+        assert_eq!(
+            GeoPos2::<f32>::try_from(wide).err(),
+            Some(GeoPos2PrecisionError::Longitude)
+        );
+    }
+
+    #[test]
+    fn geopos2_narrowing_allows_underflow_to_zero() {
+        // A coordinate smaller than an f32 subnormal collapses to 0.0. That is
+        // precision loss, so the conversion does it silently rather than failing.
+        let tiny = GeoPos2::new(1e-60, 0.0);
+        assert_eq!(
+            GeoPos2::<f32>::try_from(tiny).unwrap(),
+            GeoPos2::new(0.0f32, 0.0)
+        );
+    }
+
+    #[test]
+    fn a_geopos3_without_its_elevation_is_a_geopos2() {
+        // The two types describe the same place, and the pair is what the map
+        // queries trade in, so the projection from triple to pair has to agree
+        // with what went in.
+        let p = GeoPos3::new(46.503, 15.9232, 441.0);
+        let surface = GeoPos2::new(p.latitude, p.longitude);
+        assert_eq!((surface.latitude, surface.longitude), (46.503, 15.9232));
     }
 
     #[cfg(feature = "uom_conv")]
@@ -1097,6 +1330,57 @@ mod tests {
             assert_close_f32(back.latitude, plain.latitude);
             assert_close_f32(back.longitude, plain.longitude);
             assert_eq!(back.elevation, plain.elevation);
+        }
+
+        #[test]
+        fn a_surface_position_round_trips_as_degrees() {
+            let plain = GeoPos2::new(47.45_f64, -122.31);
+            let typed: GeoPos2<Angle<SI<f64>, f64>> = plain.into();
+            let back = GeoPos2::<f64>::from(typed);
+
+            // Approximate by necessity, for the reason `assert_close` documents.
+            assert_close(back.latitude, plain.latitude);
+            assert_close(back.longitude, plain.longitude);
+        }
+
+        #[test]
+        fn a_surface_position_is_a_pair_of_angle_quantities() {
+            // The test that catches a degrees-vs-radians slip, which no type
+            // error reports, and that a component stays in its own field, where
+            // both fields have the same type.
+            let typed: GeoPos2<Angle<SI<f64>, f64>> = GeoPos2::new(90.0_f64, -180.0).into();
+
+            assert_close(typed.latitude.get::<radian>(), std::f64::consts::FRAC_PI_2);
+            assert_close(typed.longitude.get::<degree>(), -180.0);
+
+            // ...and it really is quantities: asking for another unit returns a
+            // converted number, not the raw one that went in.
+            assert_close(typed.latitude.get::<gon>(), 100.0);
+        }
+
+        #[test]
+        fn typed_surface_positions_come_back_as_plain_degrees() {
+            // The direction a plugin needs when a value arrives already typed:
+            // each component goes in through a different unit, and degrees come
+            // out of both.
+            let typed = GeoPos2 {
+                latitude: Angle::new::<radian>(-std::f64::consts::FRAC_PI_2),
+                longitude: Angle::new::<gon>(150.0_f64),
+            };
+
+            let plain = GeoPos2::<f64>::from(typed);
+            assert_close(plain.latitude, -90.0);
+            assert_close(plain.longitude, 135.0);
+        }
+
+        #[test]
+        fn the_surface_position_impls_also_cover_f32_components() {
+            let plain = GeoPos2::new(12.5_f32, -30.25);
+            let typed: GeoPos2<Angle<SI<f32>, f32>> = plain.into();
+            let back = GeoPos2::<f32>::from(typed);
+
+            assert_close_f32(back.latitude, plain.latitude);
+            assert_close_f32(back.longitude, plain.longitude);
         }
 
         #[test]

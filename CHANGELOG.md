@@ -204,6 +204,17 @@
   named without values, so the four numbers come from `HSI_source_select_pilot`'s entry in the
   simulator's own `DataRefs.txt`, where the same four names and numbers appear six times.
 
+* Added `geometry::GeoPos2<L>`, the latitude/longitude pair for the APIs that trade a place with
+  no elevation attached - a map projection, a waypoint, a click turned back into a position on the
+  ground. `GeoPos3` is the triple, and elevation is what its `E` parameter carries, so the
+  alternative to a second type was a caller inventing an elevation to name a place. Like the other
+  shared geometry types it is generic over its component type - one parameter rather than
+  `GeoPos3`'s two, because latitude and longitude are the same quantity - and it has the
+  conversions they have: `From` a `(lat, lon)` tuple and `into_tuple` back, lossless `f32` to
+  `f64` widening, narrowing back through a fallible `TryFrom` (`GeoPos2PrecisionError`) that
+  refuses only what an `f32` cannot represent rather than what is not a place on earth, and with
+  `uom_conv` a `GeoPos2<Angle<SI<V>, V>>` in both directions, read and written in degrees.
+
 * Added `Avionics::set_mapped_to_vr`, `Avionics::is_mapped_to_vr` and `Avionics::bind_to`: the
   two things 4.4 lets a device this plugin created do that it will not do for X-Plane's own
   devices. One is to put the device's popup in a VR floating window, at the sizes it was created
