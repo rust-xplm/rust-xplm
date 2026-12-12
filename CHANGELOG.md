@@ -182,6 +182,28 @@
   recording refers to undefined behavior, so the plugin no longer has to order the two, and a
   resource-taking draw outside a recording still clones nothing.
 
+* Added `xplm::panel::SvtDisplay`, with `SvtFeatures`, `SvtOptions`, `SvtCustomData`, `SimSide`
+  and `HsiSource` (requires `xplm440`): X-Plane's synthetic-vision scene, drawn into a panel
+  rectangle by `GraphicsContext::draw_svt`. A display is created while the plugin starts up,
+  where it begins loading terrain tiles for the current aircraft position, and is released by
+  `Drop`; each one loads its own tiles, so a pilot-side and a copilot-side view can run at
+  different scales off one aircraft. Drawing is a method on the surface rather than on the
+  display, because X-Plane requires it inside a drawing callback, and it is gated on `Unrotated`
+  and `ClipTarget` together: the call clips itself to an axis-aligned rectangle, which X-Plane
+  forbids while a rotation is in effect, and being recordable is what lets a view be captured
+  into a `RetainedDrawing` - which then asks for a rotation-free replay site. Which layers are
+  drawn is a property of the call and not of the display, so `SvtFeatures` is a bit-flag newtype
+  with `|`, `&` and `contains`, plus a build-time assertion that `ALL` is still the union of the
+  eight flags it stands for. A scale that is not a finite number above zero is refused before
+  the call, because the alternative is a display that shows nothing and reports nothing; the
+  null an `XPLMCreateSVTDisplay` can answer is `Error::Failed`, and `Error::BadScale` is the new
+  variant in `panel::Error`. `SvtCustomData` replaces the simulator's state for one call, and
+  X-Plane gives no way to keep an individual value, so the parameter is `Option<SvtCustomData>`
+  and a defaulted block means level flight at mean sea level on Nav 1 rather than no override at
+  all. Its `HsiSource` is the only value set here that X-Plane does not publish: the field is
+  named without values, so the four numbers come from `HSI_source_select_pilot`'s entry in the
+  simulator's own `DataRefs.txt`, where the same four names and numbers appear six times.
+
 * Added `Avionics::set_mapped_to_vr`, `Avionics::is_mapped_to_vr` and `Avionics::bind_to`: the
   two things 4.4 lets a device this plugin created do that it will not do for X-Plane's own
   devices. One is to put the device's popup in a VR floating window, at the sizes it was created

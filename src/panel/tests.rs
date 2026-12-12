@@ -56,6 +56,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+// The synthetic-vision family's tests, with the stubs they drive. The other families stay above
+// for now; each moves out the same way when its own turn comes.
+mod svt;
+
 // ---- FFI stubs -------------------------------------------------------
 // The panel-graphics symbols, so the test binary links. They record rather than assert: a
 // panic inside an `extern "C"` function aborts the whole binary.
@@ -120,6 +124,7 @@ fn reset() {
     *record(&STENCIL) = StencilStubs::empty();
     *record(&TOUCH) = TouchStubs::empty();
     *record(&RETAINED) = RetainedStubs::empty();
+    svt::clear();
 }
 
 /// Records that a symbol was called, by name.

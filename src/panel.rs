@@ -131,6 +131,9 @@
 //! from: making one is allowed anywhere the creates are, including a flight loop or
 //! [`Plugin::start`](crate::plugin::Plugin::start), and replaying one is a draw call like any
 //! other.
+//!
+//! An [`SvtDisplay`](crate::panel::SvtDisplay) splits the same way: it is created at start-up,
+//! where it begins loading terrain tiles, and drawn from a callback.
 
 use std::mem;
 use std::os::raw::c_int;
@@ -141,6 +144,7 @@ mod fonts;
 mod primitives;
 mod retained;
 mod stencil;
+mod svt;
 mod texture_source;
 mod touch;
 mod transform;
@@ -156,6 +160,7 @@ pub use fonts::{CharSet, Font, FontMetrics, Justification, TextDrawParams};
 pub use retained::{
     Anywhere, PlaceUnrotated, RecordingError, ReplayMarker, ReplayableAt, RetainedDrawing,
 };
+pub use svt::{HsiSource, SimSide, SvtCustomData, SvtDisplay, SvtFeatures, SvtOptions};
 pub use texture_source::TextureSource;
 pub use touch::{MouseButton, TouchEvent, TouchHandler, TouchZone, TouchZoneKind};
 pub use transform::{GraphicsTransform, TransformError};
@@ -214,6 +219,18 @@ pub enum Error {
         argument: &'static str,
         /// The value that could not be expressed.
         value: u64,
+    },
+
+    /// A scale that cannot describe a view. X-Plane requires the pixels-per-degree scale of a
+    /// synthetic-vision display to be greater than zero, and `NaN` or an infinity has no scale to
+    /// draw at either. Checked before the call, because the alternative is a display that shows
+    /// nothing and reports nothing that explains it.
+    #[error("{argument} must be a finite number greater than zero, got {value}")]
+    BadScale {
+        /// Which argument was refused, named as the method spells it.
+        argument: &'static str,
+        /// The value that could not be used.
+        value: f32,
     },
 
     /// The `XPLMTextureAtlasAddImage` family answered -1: "the image could not be loaded",
