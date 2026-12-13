@@ -351,7 +351,7 @@ impl TextureAtlas<Unbaked> {
     ) -> Result<ImageIndex, Error> {
         self.created_on
             .assert_same("panel::TextureAtlas (XPLMTextureAtlasAddImage)");
-        check_rgba_len(rgba, width, height)?;
+        super::check_rgba_len(rgba, width, height)?;
         let (width, height) = (positive(width, "width")?, positive(height, "height")?);
         indexed(unsafe {
             xplm_sys::XPLMTextureAtlasAddImage(self.handle.as_ptr(), rgba.as_ptr(), width, height)
@@ -379,7 +379,7 @@ impl TextureAtlas<Unbaked> {
     ) -> Result<ImageIndex, Error> {
         self.created_on
             .assert_same("panel::TextureAtlas (XPLMTextureAtlasAddImageSet)");
-        check_rgba_len(rgba, width, height)?;
+        super::check_rgba_len(rgba, width, height)?;
         let (width, height) = (positive(width, "width")?, positive(height, "height")?);
         let (cells_x, cells_y) = (positive(cells_x, "cells_x")?, positive(cells_y, "cells_y")?);
         indexed(unsafe {
@@ -505,25 +505,6 @@ fn pixels(answer: c_int) -> Option<NonZeroU32> {
 /// as a cast, it would arrive as some other negative and look like a different bug.
 fn index_arg(index: ImageIndex) -> c_int {
     c_int::try_from(index).unwrap_or(-1)
-}
-
-/// Checks a raw-pixel buffer against the dimensions it is added with, before either reaches
-/// X-Plane. See [`TextureAtlas::add_image`]'s errors.
-fn check_rgba_len(rgba: &[u8], width: NonZeroU32, height: NonZeroU32) -> Result<(), Error> {
-    // Every dimension X-Plane can be told about multiplies out to a byte count that fits a
-    // `usize` on a 64-bit host, and on any host where one does not, no `&[u8]` can be that long
-    // either - so the ceiling is the truthful single number for "more than this buffer".
-    let expected = super::rgba_buffer_len(width.get(), height.get()).unwrap_or(usize::MAX);
-    if rgba.len() == expected {
-        Ok(())
-    } else {
-        Err(Error::BufferSizeMismatch {
-            provided: rgba.len(),
-            expected,
-            width: width.get(),
-            height: height.get(),
-        })
-    }
 }
 
 /// Where an image goes when its own size is not the answer: the pivot inside the image, the

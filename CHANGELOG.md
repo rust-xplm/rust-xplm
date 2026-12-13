@@ -246,6 +246,30 @@
   gated `Unrotated` and `ClipTarget` together, available in a recording and not under a
   rotation.
 
+* Added `xplm::panel::PanelTexture`, with `Mesh`, `DrawCall` and `GraphicsContext::draw_calls`
+  (requires `xplm440`): X-Plane's textured indexed triangle batch, laid out the way Dear ImGui
+  builds a frame, so an `ImDrawData` reaches a panel-graphics device with no conversion step. A
+  `Mesh` is the vertex and index pair. Both counts X-Plane reads come from the slice lengths, so
+  the C struct cannot disagree with the buffers it points at, and a vertex slice that is not a
+  whole number of the five floats each vertex is answers `Error::MeshNotStrided`. A `DrawCall`
+  says which indices to use, under which clip rectangle, with which texture. Its texture is an
+  `Rc<PanelTexture>`: X-Plane accepts no other handle for a batch - an atlas reference "is
+  undefined behavior, not a no-op" - and a recording keeps the textures it drew with, as it does
+  fonts and atlases. The three offsets are `u32`, because a negative one is outside the buffer
+  by definition and zero is documented as no output, and they cross to C checked, so an absurd
+  value answers `Error::TooLarge`. `draw_calls` checks every batch before dispatching any of
+  them: the index window has to lie inside the mesh, and the count has to be a multiple of
+  three. One bad batch refuses the call and nothing is drawn, because a frame with a hole in it
+  reads as a bug in the plugin's own drawing; `Error::BatchOutOfRange` and
+  `Error::BatchNotTriangles` name the batch and both numbers. The index values themselves are
+  scanned only in a debug build, which panics naming the batch, the index and the count; a
+  release build will not pay for the scan, so the GPU fetches them unchecked and that is what
+  `unsafe` is for. `PanelTexture` takes RGBA8 with the same buffer-length rule as the raw-pixel
+  atlas adds, so a mismatch is refused before X-Plane is reached. Drawing follows the rule a
+  synthetic-vision view and a map follow: every batch carries its own scissor, so `draw_calls`
+  needs `Unrotated` and `ClipTarget` together - drawable, recordable, not available under a
+  rotation.
+
 * Added `Avionics::set_mapped_to_vr`, `Avionics::is_mapped_to_vr` and `Avionics::bind_to`: the
   two things 4.4 lets a device this plugin created do that it will not do for X-Plane's own
   devices. One is to put the device's popup in a VR floating window, at the sizes it was created

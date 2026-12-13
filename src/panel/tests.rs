@@ -58,6 +58,7 @@ use std::sync::{Mutex, MutexGuard};
 
 // The map-display and synthetic-vision families' tests, with the stubs they drive. The other
 // families stay above for now; each moves out the same way when its own turn comes.
+mod imgui;
 mod map_display;
 mod svt;
 
@@ -127,6 +128,7 @@ fn reset() {
     *record(&RETAINED) = RetainedStubs::empty();
     svt::clear();
     map_display::clear();
+    imgui::clear();
 }
 
 /// Records that a symbol was called, by name.
@@ -4101,6 +4103,7 @@ fn a_pair_of_bytes_arrives_whole() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "XPLMUseStencilMask: every bit set in bits must also be set in mask")]
 fn a_bit_outside_the_mask_panics_naming_the_entry_point() {
@@ -4114,6 +4117,7 @@ fn a_bit_outside_the_mask_panics_naming_the_entry_point() {
 /// Both commands refuse the same pair, and neither reaches X-Plane to be ignored: a bit outside
 /// the mask is a bug in the calling code, and the debug assertion says so on the line that made
 /// it instead of in a log file several frames later.
+#[cfg(debug_assertions)]
 #[test]
 fn an_impossible_pair_reaches_no_entry_point() {
     let _guard = serialized();

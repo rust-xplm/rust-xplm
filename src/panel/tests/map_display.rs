@@ -719,6 +719,7 @@ fn a_display_is_destroyed_when_it_goes_away() {
 }
 
 /// Destroying a display is a main-thread call, and the guard fires before the SDK does.
+#[cfg(debug_assertions)]
 #[test]
 fn a_display_released_on_another_thread_panics_before_the_sdk_call() {
     let _guard = serialized();

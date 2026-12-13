@@ -138,11 +138,13 @@
 //! a callback, from a click handler or a flight loop - so they are methods on the display.
 
 use std::mem;
+use std::num::NonZeroU32;
 use std::os::raw::c_int;
 
 mod atlas;
 mod context;
 mod fonts;
+mod imgui;
 mod map_display;
 mod primitives;
 mod retained;
@@ -160,6 +162,7 @@ pub use context::{
     ClipTarget, Drawing, GraphicsContext, MaskSetup, Phase, Recording, Rotated, Rotation, Unrotated,
 };
 pub use fonts::{CharSet, Font, FontMetrics, Justification, TextDrawParams};
+pub use imgui::{DrawCall, Mesh, PanelTexture};
 pub use map_display::{
     EgpwsStyle, MapCustomData, MapDisplay, MapDrawInfo, MapLayers, MapOptions, MapOrientation,
     MapOverlay, MapRose,
@@ -186,7 +189,8 @@ mod private {
 
 /// The failures this module reports: an operation X-Plane could not perform, a string this
 /// crate could not hand to C, art it would not take or did not match the dimensions it came
-/// with, and a size that cannot fit a `c_int`.
+/// with, a size that cannot fit a `c_int`, and a mesh batch that reaches outside the mesh it was
+/// given.
 ///
 /// What is deliberately not here is a rejected coordinate or scale factor: that is
 /// [`TransformError`], a bad argument rather than a failed operation, and `Copy` along with
@@ -276,6 +280,47 @@ pub enum Error {
         width: u32,
         /// The height the buffer was added at.
         height: u32,
+    },
+
+    /// Vertex data whose length is not a whole number of vertices. Each one is five floats, so a
+    /// length with a remainder cannot be read as vertices: `vertices.len() / 5` would describe
+    /// fewer of them than the slice holds, and the last two or three floats would go unused
+    /// without a trace. Checked per call, because it is one comparison.
+    #[error("{floats} floats of vertex data, which is not a whole number of 5-float vertices")]
+    MeshNotStrided {
+        /// Floats the slice holds.
+        floats: usize,
+    },
+
+    /// A batch whose index window reaches outside the mesh's indices. `XPLMDrawCalls` uses
+    /// `idx_offset` and `element_count` as given, and the window is the part of the plugin's own
+    /// buffer X-Plane reads on the way to uploading it, so it is checked before anything is
+    /// dispatched. The batch is named because a frame with two hundred of them is not helped by
+    /// "an offset is bad", and because a refused call draws nothing, the first offender is the
+    /// whole answer.
+    #[error("batch {index} wants {given} {what}, and the mesh has {limit}")]
+    BatchOutOfRange {
+        /// Which batch, counting from zero in the order it was given.
+        index: usize,
+        /// Which buffer the window was read against, as the field spells it.
+        what: &'static str,
+        /// Where the window ends. Added in `u64`, so two large offsets cannot wrap into a
+        /// comparison that passes.
+        given: u64,
+        /// How long that buffer is.
+        limit: usize,
+    },
+
+    /// A batch whose index count is not a multiple of three. X-Plane states it as a requirement -
+    /// "must be a multiple of 3 for triangles" - and does not enforce it, so a count of four
+    /// would be sent and answered however GL likes. Zero is allowed, because that is documented as
+    /// producing no output rather than as an error.
+    #[error("batch {index} has {element_count} indices, which is not a whole number of triangles")]
+    BatchNotTriangles {
+        /// Which batch, counting from zero in the order it was given.
+        index: usize,
+        /// The count that is not a multiple of three.
+        element_count: u32,
     },
 }
 
@@ -498,6 +543,30 @@ pub(crate) fn rgba_buffer_len(width: u32, height: u32) -> Option<usize> {
         .checked_mul(u64::from(height))?
         .checked_mul(BYTES_PER_PIXEL as u64)?;
     usize::try_from(bytes).ok()
+}
+
+/// Checks a raw-pixel buffer against the dimensions it is used with, before either reaches
+/// X-Plane. See [`TextureAtlas::add_image`] and [`PanelTexture::new`] for why the length is
+/// checked here rather than left to the simulator.
+pub(crate) fn check_rgba_len(
+    rgba: &[u8],
+    width: NonZeroU32,
+    height: NonZeroU32,
+) -> Result<(), Error> {
+    // Every dimension X-Plane can be told about multiplies out to a byte count that fits a
+    // `usize` on a 64-bit host, and on any host where one does not, no `&[u8]` can be that long
+    // either - so the ceiling is the truthful single number for "more than this buffer".
+    let expected = rgba_buffer_len(width.get(), height.get()).unwrap_or(usize::MAX);
+    if rgba.len() == expected {
+        Ok(())
+    } else {
+        Err(Error::BufferSizeMismatch {
+            provided: rgba.len(),
+            expected,
+            width: width.get(),
+            height: height.get(),
+        })
+    }
 }
 
 #[cfg(test)]
