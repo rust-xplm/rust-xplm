@@ -83,6 +83,9 @@ pub mod geometry;
 pub mod graphics;
 /// Instanced drawing of scenery objects
 pub mod instance;
+#[cfg(feature = "xplm440")]
+#[deny(unsafe_op_in_unsafe_fn)]
+pub mod js;
 /// User interface menus
 pub mod menu;
 /// Panel graphics: 2-D drawing for avionics screens and instrument panels
@@ -97,11 +100,15 @@ pub mod scenery;
 pub mod screen;
 /// In-memory PCM sound playback
 pub mod sound;
+#[cfg(feature = "xplm440")]
+#[deny(unsafe_op_in_unsafe_fn)]
+pub(crate) mod utils;
 /// X-Plane and XPLM version info
 pub mod versions;
 /// Reading and writing the simulated weather
 pub mod weather;
 /// Relatively low-level windows
+#[deny(unsafe_op_in_unsafe_fn)]
 pub mod window;
 
 /// Writes a message to the developer console and Log.txt file

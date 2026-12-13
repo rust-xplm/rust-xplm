@@ -270,6 +270,59 @@
   needs `Unrotated` and `ClipTarget` together - drawable, recordable, not available under a
   rotation.
 
+* Split windows by content type, the way 4.4 splits a device's screen. `Window::new_opengl`,
+  `Window::new_panel_graphics` and `Window::new_browser` take `OpenGLWindowDelegate`,
+  `PanelGraphicsWindowDelegate` and `BrowserWindowDelegate`, and answer
+  `Result<WindowRef, window::Error>` instead of a handle whatever happened. The latter two
+  constructors require `xplm440`, and each trait declares only the drawing its content type has:
+  classic OpenGL calls, a `GraphicsContext` lent by `panel_drawing`, or for a web view no draw
+  method at all - X-Plane paints the page and ignores a draw callback for that content type, so a
+  window can now be built without claiming to paint pixels it will never be asked about. Which
+  callbacks X-Plane is offered comes from the same enum, so the content type, the draw slot and the
+  two page slots cannot disagree. A delegate implements one of the three for its drawing and
+  `WindowEvents` for its input (except for browser windows, which cannot intercept user input),
+  because X-Plane's pointer and keyboard slots say nothing about how a window is drawn. Mouse,
+  right-mouse and wheel hooks answer `EventDisposition` rather than the legacy `bool`, whose
+  meaning is the opposite of X-Plane's "return true to consume", so that inversion now happens
+  in one adapter instead of at every call site. `window::Error` is new, with `CreateWindowFailed`,
+  `Nul`, `NotABrowser` and `AddJsError`.
+* Added the browser half of `Window`, so a web page can be a plugin window and not only a cockpit
+  device: `Window::set_url`, `Window::refresh`, `Window::inject_script` and
+  `Window::add_js_function`, all taking `&self` and answering `Result<(), window::Error>`, plus
+  `page_finished` and `page_failed` on `BrowserWindowDelegate`. A finished load is not a success
+  guarantee - an HTTP 404 renders a page and finishes - so `page_failed` is the one to act on, and
+  its description is an `Option<&str>` because X-Plane says it may be absent.
+  `add_js_function("altitude", |window, json| ...)` registers `xplane.altitude(arg)` on that
+  window, keeping one closure per name the way a device does, since X-Plane's callback does not say
+  which name the page called. The `xplane.*` namespace is per window, so two windows may each
+  register the same name. That registration machinery is now `xplm::js`, shared with avionics
+  devices: `js::Error` carries the refusals - `InvalidJsFunctionName` for a name no page can write,
+  under the rules the device path already had, and `JsFunctionNameTaken` for a repeat on the same
+  window - and `js::return_json` is the crate's only call to `XPLMReturnString`, which is the one
+  pointer kind a browser callback may return. A handler's answer is copied and checked for interior
+  NUL bytes there, so an unsendable answer becomes a log line and `null` rather than a pointer
+  X-Plane rejects. All four browser calls, on windows and on devices alike, check the thread that
+  created the handle in debug builds, which is this crate's guard for X-Plane's "main thread only"
+  rule.
+* Deprecated `Window::new` and `Window::new_custom` in favour of `Window::new_opengl`, which names
+  the layer and decorations that those two either fixed or passed by position. `WindowDelegate`
+  stays the legacy `bool` API and an adapter wraps it, so an existing plugin compiles unchanged. One
+  behavior change comes with them: when X-Plane refuses a window, 0.4.6 returned a handle to a
+  window that did not exist and every later call on it did nothing, whereas these two now panic.
+  Both say so in their docs, in a `# Panics` section and in the deprecation note, and the
+  constructors that answer `Result` are how to keep control.
+* Added unit tests for the `window` module, in `window/tests.rs` and `window/tests/browser.rs`,
+  following the `avionics` test harness. Each callback is driven through the function pointer
+  `XPLMCreateWindowEx` received rather than by calling the Rust function, so the recorded assertions
+  cover the creation struct, which slots a content type installs and which it leaves null, the
+  delegate each callback reaches, what X-Plane is answered, the null-`refcon` paths, the legacy
+  adapter's polarity in both directions, and the handle a `xplane.*` registration is made on. The
+  `xplm440` half adds the page hooks' argument decoding, `NotABrowser` from all four browser calls,
+  name refusal and per-window namespaces, the main-thread guard's message for each call, and a
+  delegate that uses the browser methods from inside a page hook - the call that used to abort the
+  process. `window`, `js` and `utils` now deny `unsafe_op_in_unsafe_fn`, as `avionics` and `panel`
+  do.
+
 * Added `Avionics::set_mapped_to_vr`, `Avionics::is_mapped_to_vr` and `Avionics::bind_to`: the
   two things 4.4 lets a device this plugin created do that it will not do for X-Plane's own
   devices. One is to put the device's popup in a VR floating window, at the sizes it was created

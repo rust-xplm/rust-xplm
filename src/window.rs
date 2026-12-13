@@ -1,10 +1,20 @@
+use std::cell::RefCell;
 use std::ffi::CString;
 use std::ops::Deref;
 use std::os::raw::*;
 use std::ptr;
 use std::{ffi::NulError, mem};
 
-use xplm_sys;
+use xplm_sys::XPLMWindowID;
+
+use crate::avionics::EventDisposition;
+use crate::debugln;
+#[cfg(feature = "xplm440")]
+use crate::js::{add_js_function_common, JsHandlerEnvironment, JsRegistrations};
+#[cfg(feature = "xplm440")]
+use crate::panel::{GraphicsContext, Unrotated};
+#[cfg(feature = "xplm440")]
+use crate::utils::{optional_text, text_or_empty};
 
 use super::geometry::{Point, Rect};
 use super::internal::SameThread;
@@ -32,9 +42,12 @@ impl Cursor {
     }
 }
 
-/// Trait for things that can define the behavior of a window
+/// Trait for things that can define the behavior of a window.
+///
+/// This delegate is used with [`Window::new()`] and [`Window::new_custom()`], both of which
+/// assume that drawing is done with the classic OpenGL rendering stack.
 pub trait WindowDelegate: 'static {
-    /// Draws this window
+    /// Draws this window using classic OpenGL API calls.
     fn draw(&mut self, window: &Window);
     /// Handles a keyboard event
     ///
@@ -63,6 +76,99 @@ pub trait WindowDelegate: 'static {
     /// The default implementation does nothing and allows the event to propagate.
     fn scroll_event(&mut self, _window: &Window, _event: ScrollEvent) -> bool {
         true
+    }
+    /// Tells X-Plane what cursor to draw over a section of the window
+    ///
+    /// The default implementation allows X-Plane to draw the default cursor.
+    fn cursor(&mut self, _window: &Window, _position: Point<i32>) -> Cursor {
+        Cursor::Default
+    }
+}
+
+/// Trait for things that can define the drawing of an OpenGL window.
+///
+/// Used with [`Window::new_opengl()`]. Input and cursor hooks come from [`WindowEvents`], which
+/// must be implemented as well.
+pub trait OpenGLWindowDelegate: WindowEvents {
+    /// Draws this window using classic OpenGL API calls.
+    fn draw(&mut self, window: &Window);
+}
+
+/// Trait for things that can define the drawing of a panel-graphics window.
+///
+/// Used with [`Window::new_panel_graphics()`], where drawing uses the panel graphics operations
+/// introduced in XPLM 4.4.0. Input and cursor hooks come from [`WindowEvents`], which must be
+/// implemented as well.
+#[cfg(feature = "xplm440")]
+pub trait PanelGraphicsWindowDelegate: WindowEvents {
+    /// Draws this window using the modern panel graphics API.
+    fn draw(&mut self, _window: &Window, _g: &mut GraphicsContext<'_, Unrotated>);
+}
+
+/// Trait for things that can define the behavior of a browser window.
+///
+/// Used with [`Window::new_browser()`], where X-Plane draws the window with its CEF browser
+/// engine, so there is no `draw()` method. Page loading hooks report the page finishing or
+/// failing to load.
+///
+/// <div class="warning">
+///
+/// Browser windows do not provide input event hooks, because as soon as the page loads,
+/// the CEF web view takes over all input handling, including mouse, cursor and keyboard
+/// events. If you want to intercept user input, you will need to write your own input hooks
+/// using JavaScript to run inside of the browser engine, which then call into custom JS
+/// functions which you register via [`Window::add_js_function()`].
+///
+/// </div>
+#[cfg(feature = "xplm440")]
+pub trait BrowserWindowDelegate: 'static {
+    /// The page's main frame finished loading.
+    ///
+    /// This is **not** a success guarantee: X-Plane is explicit that a page rendering an
+    /// HTTP error response - a server's 404 page, for instance - "finishes" here too.
+    /// [`BrowserWindowDelegate::page_failed`] is the authoritative signal that a navigation
+    /// failed. A page that needs its own HTTP status has to report it from JavaScript, through
+    /// one of this window's `xplane.*` functions.
+    fn page_finished(&mut self, _window: &Window, _url: &str) {}
+
+    /// A navigation failed at the network level: bad URL, host unreachable, TLS failure,
+    /// missing file. `error` describes it and may be absent.
+    ///
+    /// A failure can still be followed by [`BrowserWindowDelegate::page_finished`], for a
+    /// substitute error page, which is why this rather than that is the signal to act on.
+    fn page_failed(&mut self, _window: &Window, _url: &str, _error: Option<&str>) {}
+}
+
+/// The input and cursor hooks that OpenGL and panel graphics window content types share.
+///
+/// <div class="warning">
+///
+/// A browser window cannot intercept input events directly. See `BrowserWindowDelegate` for
+/// more details.
+///
+/// </div>
+pub trait WindowEvents: 'static {
+    /// Handles a keyboard event
+    ///
+    /// The default implementation does nothing
+    fn keyboard_event(&mut self, _window: &Window, _event: KeyEvent) {}
+    /// Handles a mouse event
+    ///
+    /// The default implementation does nothing and allows the event to propagate.
+    fn mouse_event(&mut self, _window: &Window, _event: MouseEvent) -> EventDisposition {
+        EventDisposition::Propagate
+    }
+    /// Handles a right-click event
+    ///
+    /// The default implementation does nothing and allows the event to propagate.
+    fn right_mouse_event(&mut self, _window: &Window, _event: MouseEvent) -> EventDisposition {
+        EventDisposition::Propagate
+    }
+    /// Handles a scroll event
+    ///
+    /// The default implementation does nothing and allows the event to propagate.
+    fn scroll_event(&mut self, _window: &Window, _event: ScrollEvent) -> EventDisposition {
+        EventDisposition::Propagate
     }
     /// Tells X-Plane what cursor to draw over a section of the window
     ///
@@ -118,48 +224,98 @@ pub enum WindowPositioningMode {
     Vr = xplm_sys::xplm_WindowVR as _,
 }
 
+/// Defines what type of content and drawing is performed in the window,
+/// and holds the associated delegate
+enum WindowContentType {
+    /// Window content is drawn using OpenGL (the classic X-Plane drawing method)
+    OpenGL(Box<dyn OpenGLWindowDelegate>),
+    #[cfg(feature = "xplm440")]
+    /// Window content is drawn using the panel graphics API (requires the "xplm440" feature)
+    PanelGraphics(Box<dyn PanelGraphicsWindowDelegate>),
+    #[cfg(feature = "xplm440")]
+    /// The window contains a CEF browser session, which does its own drawing (requires the
+    /// `xplm440` feature)
+    Browser(Box<dyn BrowserWindowDelegate>),
+}
+
+#[cfg(feature = "xplm440")]
+impl WindowContentType {
+    /// The SDK's content-type value for this window.
+    fn as_xplm(&self) -> i32 {
+        match self {
+            WindowContentType::OpenGL(_) => xplm_sys::xplm_WindowContentTypeOpenGL as i32,
+            WindowContentType::PanelGraphics(_) => {
+                xplm_sys::xplm_WindowContentTypePanelGraphics as i32
+            }
+            WindowContentType::Browser(_) => xplm_sys::xplm_WindowContentTypeBrowser as i32,
+        }
+    }
+    /// The draw callback to offer X-Plane. A browser window paints nothing, so it gets none.
+    fn window_draw_func(&self) -> Option<unsafe extern "C" fn(XPLMWindowID, *mut c_void)> {
+        match self {
+            WindowContentType::OpenGL(_) | WindowContentType::PanelGraphics(_) => Some(window_draw),
+            WindowContentType::Browser(_) => None,
+        }
+    }
+    /// The load-finished callback to offer X-Plane, which only a browser window gets.
+    fn page_finished_hook(
+        &self,
+    ) -> Option<unsafe extern "C" fn(XPLMWindowID, *const c_char, *mut c_void)> {
+        match self {
+            WindowContentType::OpenGL(_) | WindowContentType::PanelGraphics(_) => None,
+            WindowContentType::Browser(_) => Some(page_finished_hook),
+        }
+    }
+    /// The load-error callback to offer X-Plane, which only a browser window gets.
+    fn page_failed_hook(
+        &self,
+    ) -> Option<unsafe extern "C" fn(XPLMWindowID, *const c_char, *const c_char, *mut c_void)> {
+        match self {
+            WindowContentType::OpenGL(_) | WindowContentType::PanelGraphics(_) => None,
+            WindowContentType::Browser(_) => Some(page_failed_hook),
+        }
+    }
+}
+
+#[cfg(not(feature = "xplm440"))]
+impl WindowContentType {
+    /// The draw callback to offer X-Plane. Without `xplm440` every window draws with OpenGL.
+    fn window_draw_func(&self) -> Option<unsafe extern "C" fn(XPLMWindowID, *mut c_void)> {
+        Some(window_draw)
+    }
+}
+
 /// A basic window that may appear on the screen
 ///
 /// A window has a position and size, but no appearance. Plugins must draw in their draw callbacks
 /// to make windows appear.
 pub struct Window {
     /// The window ID
-    id: xplm_sys::XPLMWindowID,
-    /// The delegate
-    delegate: Box<dyn WindowDelegate>,
+    id: XPLMWindowID,
+    /// The type of content and drawing this window does
+    content_type: RefCell<WindowContentType>,
+    // Cached discriminator so that accessor methods never touch content_type, which is borrowed
+    // mutably while any delegate callback from X-Plane is in flight. Do not refactor away.
+    #[cfg(feature = "xplm440")]
+    browser: bool,
+    #[cfg(feature = "xplm440")]
+    js_functions: RefCell<JsRegistrations>,
     // Debug-build guard: this handle's release must run on the thread that
     // created it. See `internal::SameThread`.
     created_on: SameThread,
 }
 
 impl Window {
-    /// Creates a new window with the provided geometry and returns a reference to it
-    ///
-    /// The window is originally not visible.
-    #[allow(clippy::new_ret_no_self)]
-    pub fn new<R: Into<Rect<i32>>, D: WindowDelegate>(geometry: R, delegate: D) -> WindowRef {
-        Self::new_custom(
-            geometry,
-            WindowLayer::FloatingWindows,
-            WindowDecorations::None,
-            delegate,
-        )
-    }
-    pub fn new_custom<R: Into<Rect<i32>>, D: WindowDelegate>(
-        geometry: R,
+    /// Handles the common call to XPLMCreateWindowEx for all the various window content types
+    fn new_for_content_type(
+        geometry: Rect<i32>,
         layer: WindowLayer,
         decorations: WindowDecorations,
-        delegate: D,
-    ) -> WindowRef {
-        let geometry = geometry.into();
-
-        let mut window_box = Box::new(Window {
-            id: ptr::null_mut(),
-            delegate: Box::new(delegate),
-            created_on: SameThread::capture(),
-        });
-        let window_ptr: *mut Window = &mut *window_box;
-
+        window: &mut Window,
+    ) -> Result<(), Error> {
+        let window_ptr: *mut Window = window;
+        // Caution re: `window.content_type.borrow()` do not hoist and do not make any of
+        // them borrow_mut().
         let mut window_info = xplm_sys::XPLMCreateWindow_t {
             structSize: mem::size_of::<xplm_sys::XPLMCreateWindow_t>() as _,
             left: geometry.left(),
@@ -167,7 +323,7 @@ impl Window {
             right: geometry.right(),
             bottom: geometry.bottom(),
             visible: 0,
-            drawWindowFunc: Some(window_draw),
+            drawWindowFunc: window.content_type.borrow().window_draw_func(),
             handleMouseClickFunc: Some(window_mouse),
             handleKeyFunc: Some(window_key),
             handleCursorFunc: Some(window_cursor),
@@ -176,20 +332,100 @@ impl Window {
             decorateAsFloatingWindow: decorations as _,
             layer: layer as _,
             handleRightClickFunc: Some(window_right_mouse),
-            // Fields added to XPLMCreateWindow_t in SDK 4.4.0. Plain OpenGL
-            // content; the browser (CEF) callbacks are unused for now.
             #[cfg(feature = "xplm440")]
-            contentType: xplm_sys::xplm_WindowContentTypeOpenGL as _,
+            contentType: window.content_type.borrow().as_xplm(),
             #[cfg(feature = "xplm440")]
-            browserLoadFinishedFunc: None,
+            browserLoadFinishedFunc: window.content_type.borrow().page_finished_hook(),
             #[cfg(feature = "xplm440")]
-            browserLoadErrorFunc: None,
+            browserLoadErrorFunc: window.content_type.borrow().page_failed_hook(),
         };
+        let id = unsafe { xplm_sys::XPLMCreateWindowEx(&mut window_info) };
+        if id.is_null() {
+            return Err(Error::CreateWindowFailed);
+        }
+        window.id = id;
+        Ok(())
+    }
 
-        let window_id = unsafe { xplm_sys::XPLMCreateWindowEx(&mut window_info) };
-        window_box.id = window_id;
+    #[deprecated(
+        since = "0.5.0",
+        note = "use [`Window::new_opengl()`] instead; this panics if creating the window fails"
+    )]
+    /// Creates a new window with the provided geometry and returns a reference to it.
+    /// The window is created in the [`WindowLayer::FloatingWindows`] layer and with
+    /// [`WindowDecorations::None`] matching the legacy behavior of this method.
+    /// The window is initially not visible.
+    ///
+    /// # Panics
+    ///
+    /// If creating the window fails for whatever reason, this function will panic.
+    /// Use [`Window::new_opengl()`] for a version that returns an error instead.
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new<R: Into<Rect<i32>>, D: WindowDelegate>(geometry: R, delegate: D) -> WindowRef {
+        let delegate = ClassicDelegateAdapter {
+            delegate: Box::new(delegate),
+        };
+        Self::new_opengl(
+            geometry,
+            WindowLayer::FloatingWindows,
+            WindowDecorations::None,
+            delegate,
+        )
+        .unwrap_or_else(|e| {
+            panic!("Error creating window and this method cannot return errors: {e}")
+        })
+    }
 
-        WindowRef { window: window_box }
+    #[deprecated(
+        since = "0.5.0",
+        note = "use [`Window::new_opengl()`] instead; this panics if creating the window fails"
+    )]
+    /// Creates a new window with the provided `geometry`, window `layer` and `decorations`
+    /// and returns a reference to it. The window is initially not visible.
+    ///
+    /// # Panics
+    ///
+    /// If creating the window fails for whatever reason, this function will panic.
+    /// Use [`Window::new_opengl()`] for a version that returns an error instead.
+    pub fn new_custom<R: Into<Rect<i32>>, D: WindowDelegate>(
+        geometry: R,
+        layer: WindowLayer,
+        decorations: WindowDecorations,
+        delegate: D,
+    ) -> WindowRef {
+        let delegate = ClassicDelegateAdapter {
+            delegate: Box::new(delegate),
+        };
+        Self::new_opengl(geometry, layer, decorations, delegate).unwrap_or_else(|e| {
+            panic!("Error creating window and this method cannot return errors: {e}")
+        })
+    }
+
+    /// Creates a window whose contents are drawn using the classic X-Plane OpenGL API.
+    /// The arguments specify the window's initial `geometry`, window `layer` and `decorations`.
+    /// The window is initially not visible.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CreateWindowFailed`] if [`xplm_sys::XPLMCreateWindowEx()`] returned
+    /// a NULL window handle.
+    pub fn new_opengl<R: Into<Rect<i32>>, D: OpenGLWindowDelegate>(
+        geometry: R,
+        layer: WindowLayer,
+        decorations: WindowDecorations,
+        delegate: D,
+    ) -> Result<WindowRef, Error> {
+        let mut window_box = Box::new(Window {
+            id: ptr::null_mut(),
+            content_type: RefCell::new(WindowContentType::OpenGL(Box::new(delegate))),
+            #[cfg(feature = "xplm440")]
+            browser: false,
+            #[cfg(feature = "xplm440")]
+            js_functions: RefCell::new(Vec::new()),
+            created_on: SameThread::capture(),
+        });
+        Self::new_for_content_type(geometry.into(), layer, decorations, &mut window_box)?;
+        Ok(WindowRef { window: window_box })
     }
 
     /// Returns the geometry of this window
@@ -271,35 +507,303 @@ impl Window {
             );
         }
     }
+
     /// Returns the underlying `XPLMWindowID` from XPLM.
     ///
     /// # Safety
-    /// The window will be destroyed when this `Window` struct is dropped, so the caller must
-    /// take care not to use to the returned `XPLMWindowID` pointer afterwards.
-    pub unsafe fn id(&self) -> xplm_sys::XPLMWindowID {
+    /// The window will be destroyed when this `Window` struct is dropped, so the caller must take
+    /// care not to use the returned `XPLMWindowID` pointer afterwards.
+    pub unsafe fn id(&self) -> XPLMWindowID {
         self.id
     }
+}
+
+#[cfg(feature = "xplm440")]
+impl Window {
+    /// Creates a window whose contents are drawn using the X-Plane panel graphics API.
+    /// The arguments specify the window's initial `geometry`, window `layer` and `decorations`.
+    /// The window is initially not visible.
+    ///
+    /// <div class="warning">Requires the <tt>xplm440</tt> feature.</div>
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CreateWindowFailed`] if [`xplm_sys::XPLMCreateWindowEx()`] returned
+    /// a NULL window handle.
+    pub fn new_panel_graphics<R: Into<Rect<i32>>, D: PanelGraphicsWindowDelegate>(
+        geometry: R,
+        layer: WindowLayer,
+        decorations: WindowDecorations,
+        delegate: D,
+    ) -> Result<WindowRef, Error> {
+        let mut window_box = Box::new(Window {
+            id: ptr::null_mut(),
+            content_type: RefCell::new(WindowContentType::PanelGraphics(Box::new(delegate))),
+            browser: false,
+            js_functions: RefCell::new(Vec::new()),
+            created_on: SameThread::capture(),
+        });
+        Self::new_for_content_type(geometry.into(), layer, decorations, &mut window_box)?;
+        Ok(WindowRef { window: window_box })
+    }
+
+    /// Creates a window whose contents are a CEF web view and points it at `url`. The arguments
+    /// specify the window's initial `geometry`, `layer` and `decorations`. The window is initially
+    /// not visible.
+    ///
+    /// <div class="warning">Requires the <tt>xplm440</tt> feature.</div>
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::CreateWindowFailed`] if [`xplm_sys::XPLMCreateWindowEx()`] returned
+    ///   a NULL window handle.
+    /// - [`Error::Nul`] if `url` contains a NUL byte.
+    pub fn new_browser<R: Into<Rect<i32>>, U: AsRef<str>, D: BrowserWindowDelegate>(
+        geometry: R,
+        layer: WindowLayer,
+        decorations: WindowDecorations,
+        url: U,
+        delegate: D,
+    ) -> Result<WindowRef, Error> {
+        let mut window_box = Box::new(Window {
+            id: ptr::null_mut(),
+            content_type: RefCell::new(WindowContentType::Browser(Box::new(delegate))),
+            browser: true,
+            js_functions: RefCell::new(Vec::new()),
+            created_on: SameThread::capture(),
+        });
+        let url = CString::new(url.as_ref())?;
+        Self::new_for_content_type(geometry.into(), layer, decorations, &mut window_box)?;
+        unsafe { xplm_sys::XPLMWindowSetURL(window_box.id, url.as_ptr()) };
+        Ok(WindowRef { window: window_box })
+    }
+
+    /// Points this browser window's page at `url`, replacing whatever it shows or has queued.
+    /// The window must have been created using [`Window::new_browser()`].
+    ///
+    /// Safe at any moment, including before the web view has finished initialising: X-Plane
+    /// queues the load and applies it once the page is ready.
+    ///
+    /// <div class="warning">Requires the <tt>xplm440</tt> feature.</div>
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Nul`] if `url` contains a NUL byte.
+    /// - [`Error::NotABrowser`] if the window isn't a browser
+    pub fn set_url<U: AsRef<str>>(&self, url: U) -> Result<(), Error> {
+        self.created_on
+            .assert_same("window::Window (XPLMWindowSetURL)");
+        if !self.browser {
+            return Err(Error::NotABrowser);
+        }
+        let url = CString::new(url.as_ref())?;
+        unsafe { xplm_sys::XPLMWindowSetURL(self.id, url.as_ptr()) };
+        Ok(())
+    }
+
+    /// Reloads this browser window's current page. The window must have been created using
+    /// [`Window::new_browser()`].
+    ///
+    /// `ignore_cache` bypasses the HTTP cache, the equivalent of a shift-reload in a browser.
+    ///
+    /// <div class="warning">Requires the <tt>xplm440</tt> feature.</div>
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotABrowser`] if the window isn't a browser
+    pub fn refresh(&self, ignore_cache: bool) -> Result<(), Error> {
+        self.created_on
+            .assert_same("window::Window (XPLMWindowRefresh)");
+        if !self.browser {
+            return Err(Error::NotABrowser);
+        }
+        unsafe { xplm_sys::XPLMWindowRefresh(self.id, ignore_cache.into()) };
+        Ok(())
+    }
+
+    /// Runs a JavaScript snippet in a browser window's main frame.
+    /// The window must have been created using [`Window::new_browser()`].
+    ///
+    /// <div class="warning">Requires the <tt>xplm440</tt> feature.</div>
+    ///
+    /// The snippet sees the same `xplane.*` namespace the page does. If injected before
+    /// the page has finished loading, it may run against an empty document.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotABrowser`] if the window isn't a browser
+    /// - [`Error::Nul`] if `script` contains a NUL byte.
+    pub fn inject_script<S: AsRef<str>>(&self, script: S) -> Result<(), Error> {
+        self.created_on
+            .assert_same("window::Window (XPLMWindowInjectScript)");
+        if !self.browser {
+            return Err(Error::NotABrowser);
+        }
+        let script = CString::new(script.as_ref())?;
+        unsafe { xplm_sys::XPLMWindowInjectScript(self.id, script.as_ptr()) };
+        Ok(())
+    }
+
+    /// Adds a custom function to the JavaScript engine inside this window, callable from the page
+    /// as `xplane.<name>(arg)`. `handler` runs when the page calls that name. The window must have
+    /// been created using [`Window::new_browser()`].
+    ///
+    /// <div class="warning">Requires the <tt>xplm440</tt> feature.</div>
+    ///
+    /// `handler` is passed the following arguments when invoked:
+    /// - the window ID it is being called about (the same value as [`Window::id()`])
+    /// - the JSON the page passed in `arg`
+    ///
+    /// The handler should return the JSON the page's Promise resolves to, or `None` for `null`. If
+    /// the returned string is not valid JSON, X-Plane reports it to the plugin's error callback and
+    /// to Log.txt, and the Promise resolves to `null` anyway.
+    ///
+    /// ```no_run
+    /// use xplm::window::Window;
+    ///
+    /// # fn start(window: &Window) -> Result<(), xplm::window::Error> {
+    /// // The page calls `xplane.altitude()` and gets whatever the plugin is holding.
+    /// window.add_js_function("altitude", |_window_id, _json| Some("4200".to_string()))?;
+    /// // A second name, a second closure: nothing has to parse the payload to know which ran.
+    /// window.add_js_function("log", |_window, json| {
+    ///     println!("the page said {json}");
+    ///     None
+    /// })?;
+    /// // Registering one name twice is refused: X-Plane would keep the first registration,
+    /// // report the second to the plugin's error callback and drop it.
+    /// assert!(window.add_js_function("altitude", |_window, _json| None).is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// This crate owns the closure from the call onwards: it lives in the handle and is dropped
+    /// when the window is destroyed. That is sound because X-Plane keys these registrations on the
+    /// window, so nothing is called for a window that is gone.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotABrowser`] if the window isn't a browser
+    /// - [`Error::AddJsError`] if the window is a browser, but registration couldn't be performed
+    ///   for a JavaScript-specific reason. See [`crate::js::Error`] for more details.
+    pub fn add_js_function<N, F>(&self, name: N, handler: F) -> Result<(), Error>
+    where
+        N: AsRef<str>,
+        F: FnMut(XPLMWindowID, &str) -> Option<String> + 'static,
+    {
+        self.created_on
+            .assert_same("window::Window (XPLMWindowAddBrowserFunction)");
+        if !self.browser {
+            return Err(Error::NotABrowser);
+        }
+        add_js_function_common::<_, _, Self>(
+            self.id,
+            &mut self.js_functions.borrow_mut(),
+            name,
+            xplm_sys::XPLMWindowAddBrowserFunction,
+            handler,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "xplm440")]
+impl JsHandlerEnvironment for Window {
+    const NAME: &'static str = "window";
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
         self.created_on
             .assert_same("window::Window (XPLMDestroyWindow)");
-        unsafe {
-            xplm_sys::XPLMDestroyWindow(self.id);
+        if !self.id.is_null() {
+            unsafe { xplm_sys::XPLMDestroyWindow(self.id) };
         }
     }
 }
 
+struct ClassicDelegateAdapter {
+    delegate: Box<dyn WindowDelegate>,
+}
+
+impl OpenGLWindowDelegate for ClassicDelegateAdapter {
+    fn draw(&mut self, window: &Window) {
+        self.delegate.draw(window);
+    }
+}
+
+impl WindowEvents for ClassicDelegateAdapter {
+    fn keyboard_event(&mut self, window: &Window, event: KeyEvent) {
+        self.delegate.keyboard_event(window, event);
+    }
+    fn mouse_event(&mut self, window: &Window, event: MouseEvent) -> EventDisposition {
+        if self.delegate.mouse_event(window, event) {
+            EventDisposition::Propagate
+        } else {
+            EventDisposition::Consume
+        }
+    }
+    fn right_mouse_event(&mut self, window: &Window, event: MouseEvent) -> EventDisposition {
+        if self.delegate.right_mouse_event(window, event) {
+            EventDisposition::Propagate
+        } else {
+            EventDisposition::Consume
+        }
+    }
+    fn scroll_event(&mut self, window: &Window, event: ScrollEvent) -> EventDisposition {
+        if self.delegate.scroll_event(window, event) {
+            EventDisposition::Propagate
+        } else {
+            EventDisposition::Consume
+        }
+    }
+    fn cursor(&mut self, window: &Window, position: Point<i32>) -> Cursor {
+        self.delegate.cursor(window, position)
+    }
+}
+
+/// Errors that certain window operations can return
+#[derive(thiserror::Error, Debug)]
+pub enum Error {
+    /// XPLMCreateWindowEx() failed and returned a NULL window pointer
+    #[error("XPLMCreateWindowEx() failed and returned a NULL window pointer")]
+    CreateWindowFailed,
+    /// A string X-Plane takes as a C string contained a NUL byte.
+    #[cfg(feature = "xplm440")]
+    #[error(transparent)]
+    Nul(#[from] std::ffi::NulError),
+    /// Attempted to set the URL or refresh a non-browser window
+    #[cfg(feature = "xplm440")]
+    #[error("window content is not a browser")]
+    NotABrowser,
+    /// Adding a JavaScript function failed for some underlying reason.
+    #[cfg(feature = "xplm440")]
+    #[error(transparent)]
+    AddJsError(#[from] crate::js::Error),
+}
+
 /// Callback in which windows are drawn
-unsafe extern "C" fn window_draw(_window: xplm_sys::XPLMWindowID, refcon: *mut c_void) {
+unsafe extern "C" fn window_draw(_window: XPLMWindowID, refcon: *mut c_void) {
     let window = refcon as *mut Window;
-    (*window).delegate.draw(&*window);
+    let Some(window) = (unsafe { window.as_ref() }) else {
+        debugln!("window_draw() called with NULL refcon");
+        return;
+    };
+    match &mut *window.content_type.borrow_mut() {
+        WindowContentType::OpenGL(delegate) => delegate.draw(window),
+        #[cfg(feature = "xplm440")]
+        WindowContentType::PanelGraphics(delegate) => {
+            crate::panel::panel_drawing(|context| delegate.draw(window, context));
+        }
+        #[cfg(feature = "xplm440")]
+        WindowContentType::Browser(_) => {
+            debugln!("window_draw() called for browser window, which shouldn't have one");
+        }
+    }
 }
 
 /// Keyboard callback
 unsafe extern "C" fn window_key(
-    _window: xplm_sys::XPLMWindowID,
+    _window: XPLMWindowID,
     key: c_char,
     flags: xplm_sys::XPLMKeyFlags,
     virtual_key: c_char,
@@ -307,9 +811,22 @@ unsafe extern "C" fn window_key(
     losing_focus: c_int,
 ) {
     let window = refcon as *mut Window;
+    let Some(window) = (unsafe { window.as_ref() }) else {
+        debugln!("window_key() called with NULL refcon");
+        return;
+    };
     if losing_focus == 0 {
         match KeyEvent::from_xplm(key, flags, virtual_key) {
-            Ok(event) => (*window).delegate.keyboard_event(&*window, event),
+            Ok(event) => match &mut *window.content_type.borrow_mut() {
+                WindowContentType::OpenGL(delegate) => delegate.keyboard_event(window, event),
+                #[cfg(feature = "xplm440")]
+                WindowContentType::PanelGraphics(delegate) => {
+                    delegate.keyboard_event(window, event)
+                }
+                #[cfg(feature = "xplm440")]
+                // Browser windows cannot intercept input events
+                WindowContentType::Browser(_) => (),
+            },
             Err(e) => super::debugln!("Invalid key event received: {:?}", e),
         }
     }
@@ -317,57 +834,91 @@ unsafe extern "C" fn window_key(
 
 /// Mouse callback
 unsafe extern "C" fn window_mouse(
-    _window: xplm_sys::XPLMWindowID,
+    _window: XPLMWindowID,
     x: c_int,
     y: c_int,
     status: xplm_sys::XPLMMouseStatus,
     refcon: *mut c_void,
 ) -> c_int {
     let window = refcon as *mut Window;
-    if let Some(action) = MouseAction::from_xplm(status) {
-        let position = Point::from((x, y));
-        let event = MouseEvent::new(position, action);
-        !(*window).delegate.mouse_event(&*window, event) as c_int
-    } else {
-        // Propagate
-        0
-    }
+    let Some(window) = (unsafe { window.as_ref() }) else {
+        debugln!("window_mouse() called with NULL refcon");
+        return EventDisposition::Propagate.as_xplm();
+    };
+    let Some(action) = MouseAction::from_xplm(status) else {
+        debugln!("window_mouse() called with unknown mouse status");
+        return EventDisposition::Propagate.as_xplm();
+    };
+    let position = Point::from((x, y));
+    let event = MouseEvent::new(position, action);
+    let disposition = match &mut *window.content_type.borrow_mut() {
+        WindowContentType::OpenGL(delegate) => delegate.mouse_event(window, event),
+        #[cfg(feature = "xplm440")]
+        WindowContentType::PanelGraphics(delegate) => delegate.mouse_event(window, event),
+        #[cfg(feature = "xplm440")]
+        // Browser windows cannot intercept input events
+        WindowContentType::Browser(_) => EventDisposition::Propagate,
+    };
+    disposition.as_xplm()
 }
 
 /// Right-mouse callback
 unsafe extern "C" fn window_right_mouse(
-    _window: xplm_sys::XPLMWindowID,
+    _window: XPLMWindowID,
     x: c_int,
     y: c_int,
     status: xplm_sys::XPLMMouseStatus,
     refcon: *mut c_void,
 ) -> c_int {
     let window = refcon as *mut Window;
-    if let Some(action) = MouseAction::from_xplm(status) {
-        let position = Point::from((x, y));
-        let event = MouseEvent::new(position, action);
-        !(*window).delegate.right_mouse_event(&*window, event) as c_int
-    } else {
-        // Propagate
-        0
-    }
+    let Some(window) = (unsafe { window.as_ref() }) else {
+        debugln!("window_right_mouse() called with NULL refcon");
+        return EventDisposition::Propagate.as_xplm();
+    };
+    let Some(action) = MouseAction::from_xplm(status) else {
+        debugln!("window_right_mouse() called with unknown mouse status");
+        return EventDisposition::Propagate.as_xplm();
+    };
+    let position = Point::from((x, y));
+    let event = MouseEvent::new(position, action);
+    let disposition = match &mut *window.content_type.borrow_mut() {
+        WindowContentType::OpenGL(delegate) => delegate.right_mouse_event(window, event),
+        #[cfg(feature = "xplm440")]
+        WindowContentType::PanelGraphics(delegate) => delegate.right_mouse_event(window, event),
+        #[cfg(feature = "xplm440")]
+        // Browser windows cannot intercept input events
+        WindowContentType::Browser(_) => EventDisposition::Propagate,
+    };
+    disposition.as_xplm()
 }
 
 /// Cursor callback
 unsafe extern "C" fn window_cursor(
-    _window: xplm_sys::XPLMWindowID,
+    _window: XPLMWindowID,
     x: c_int,
     y: c_int,
     refcon: *mut c_void,
 ) -> xplm_sys::XPLMCursorStatus {
     let window = refcon as *mut Window;
-    let cursor = (*window).delegate.cursor(&*window, Point::from((x, y)));
+    let point = Point::from((x, y));
+    let Some(window) = (unsafe { window.as_ref() }) else {
+        debugln!("window_cursor() called with NULL refcon");
+        return Cursor::default().as_xplm();
+    };
+    let cursor = match &mut *window.content_type.borrow_mut() {
+        WindowContentType::OpenGL(delegate) => delegate.cursor(window, point),
+        #[cfg(feature = "xplm440")]
+        WindowContentType::PanelGraphics(delegate) => delegate.cursor(window, point),
+        #[cfg(feature = "xplm440")]
+        // Browser windows cannot intercept input events
+        WindowContentType::Browser(_) => Cursor::Default,
+    };
     cursor.as_xplm()
 }
 
 /// Scroll callback
 unsafe extern "C" fn window_scroll(
-    _window: xplm_sys::XPLMWindowID,
+    _window: XPLMWindowID,
     x: c_int,
     y: c_int,
     wheel: c_int,
@@ -385,12 +936,69 @@ unsafe extern "C" fn window_scroll(
         (0, clicks)
     };
     let event = ScrollEvent::new(position, dx, dy);
+    let Some(window) = (unsafe { window.as_ref() }) else {
+        debugln!("window_scroll() called with NULL refcon");
+        return EventDisposition::Propagate.as_xplm();
+    };
+    let disposition = match &mut *window.content_type.borrow_mut() {
+        WindowContentType::OpenGL(delegate) => delegate.scroll_event(window, event),
+        #[cfg(feature = "xplm440")]
+        WindowContentType::PanelGraphics(delegate) => delegate.scroll_event(window, event),
+        #[cfg(feature = "xplm440")]
+        // Browser windows cannot intercept input events
+        WindowContentType::Browser(_) => EventDisposition::Propagate,
+    };
+    disposition.as_xplm()
+}
 
-    let propagate = (*window).delegate.scroll_event(&*window, event);
-    if propagate {
-        0
+/// A browser window's main frame finished loading.
+///
+/// # Safety
+///
+/// Called only by X-Plane, on the main thread, with the `refcon` this module registered.
+#[cfg(feature = "xplm440")]
+unsafe extern "C" fn page_finished_hook(
+    _window: XPLMWindowID,
+    url: *const c_char,
+    refcon: *mut c_void,
+) {
+    let window = refcon as *mut Window;
+    let Some(window) = (unsafe { window.as_ref() }) else {
+        debugln!("page_finished_hook() called with NULL refcon");
+        return;
+    };
+    let url =
+        unsafe { text_or_empty(<Window as JsHandlerEnvironment>::NAME, "page_finished", url) };
+    if let WindowContentType::Browser(delegate) = &mut *window.content_type.borrow_mut() {
+        delegate.page_finished(window, &url);
     } else {
-        1
+        debugln!("Reached page_finished_hook() through non-browser window");
+    }
+}
+
+#[cfg(feature = "xplm440")]
+/// A browser window's navigation failed at the network level.
+///
+/// # Safety
+///
+/// Called only by X-Plane, on the main thread, with the `refcon` this module registered.
+unsafe extern "C" fn page_failed_hook(
+    _window: XPLMWindowID,
+    url: *const c_char,
+    error: *const c_char,
+    refcon: *mut c_void,
+) {
+    let window = refcon as *mut Window;
+    let Some(window) = (unsafe { window.as_ref() }) else {
+        debugln!("page_failed_hook() called with NULL refcon");
+        return;
+    };
+    let url = unsafe { text_or_empty(<Window as JsHandlerEnvironment>::NAME, "page_failed", url) };
+    let error = unsafe { optional_text(error) };
+    if let WindowContentType::Browser(delegate) = &mut *window.content_type.borrow_mut() {
+        delegate.page_failed(window, &url, error.as_deref());
+    } else {
+        debugln!("Reached page_failed_hook() through non-browser window");
     }
 }
 
@@ -852,3 +1460,6 @@ impl ScrollEvent {
         self.scroll_y
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -44,6 +44,8 @@
 //! callbacks, the `xplane.*` closures, and the SDK stubs and recorded state only they need.
 //! `avionics::browser`'s counterpart in `tests.rs`, gated by the same feature.
 
+use crate::js;
+
 use super::*;
 
 /// The url the `XPLMAvionicsSetURL` stub last received.
@@ -593,7 +595,10 @@ fn a_name_registered_twice_is_refused_rather_than_dropped() {
     let again = device.add_js_function("getAltitude", handler("getAltitude", None));
 
     assert!(
-        matches!(&again, Err(Error::JsFunctionNameTaken(text)) if text == "getAltitude"),
+        matches!(
+            &again,
+            Err(Error::AddJsError(js::Error::JsFunctionNameTaken(text))) if text == "getAltitude",
+        ),
         "X-Plane keeps the first registration and silently drops the second, which is a \
          lost function the plugin believes it has, got {again:?}"
     );
@@ -647,7 +652,10 @@ fn a_name_that_is_not_a_javascript_identifier_is_refused_before_the_call() {
     ] {
         let refused = device.add_js_function(name, handler("refused", None));
         assert!(
-            matches!(&refused, Err(Error::InvalidJsFunctionName(text)) if *text == reason),
+            matches!(
+                &refused,
+                Err(Error::AddJsError(js::Error::InvalidJsFunctionName(text))) if *text == reason
+            ),
             "[{name}] must be refused with \"{reason}\", got {refused:?}"
         );
     }

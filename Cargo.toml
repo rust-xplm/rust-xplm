@@ -1,7 +1,7 @@
 [package]
 authors = ["Sam Crow <samcrow@uw.edu>", "Sašo Kiselkov <saso@hotstart.net>"]
 name = "xplm"
-version = "0.4.6"
+version = "0.5.0"
 license = "MIT/Apache-2.0"
 repository = "https://git.hotstart.net/skiselkov/rust-xplm"
 keywords = ["X-Plane", "plugin"]
@@ -94,5 +94,15 @@ required-features = ["xplm440"]
 
 [[example]]
 name = "panel_g1000"
+crate-type = ["cdylib"]
+required-features = ["xplm440"]
+
+[[example]]
+name = "window_browser"
+crate-type = ["cdylib"]
+required-features = ["xplm440"]
+
+[[example]]
+name = "window_panel_graphics"
 crate-type = ["cdylib"]
 required-features = ["xplm440"]

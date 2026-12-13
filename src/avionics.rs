@@ -195,6 +195,8 @@ use std::rc::Rc;
 use crate::geometry::{Point, Rect, Size};
 use crate::internal::SameThread;
 #[cfg(feature = "xplm440")]
+use crate::js::JsRegistrations;
+#[cfg(feature = "xplm440")]
 use crate::panel::{touch_event_hook, TouchRegistration};
 #[cfg(feature = "xplm440")]
 use crate::scenery::Object;
@@ -205,7 +207,7 @@ use crate::window::{Cursor, KeyEvent, MouseAction, MouseEvent, ScrollEvent};
 // Private modules: everything a plugin needs is re-exported below, so the paths above stay the
 // only paths anyone writes.
 #[cfg(feature = "xplm440")]
-mod browser;
+pub(crate) mod browser;
 #[cfg(feature = "xplm440")]
 mod panel_graphics;
 #[cfg(feature = "xplm440")]
@@ -802,7 +804,10 @@ pub trait DeviceInput: AvionicsDelegate {
     }
 }
 
-/// What a [`DeviceInput`] hook tells X-Plane to do with the event it handed over.
+/// What a [`DeviceInput`] hook, or a window delegate's input hook, tells X-Plane to do with the
+/// event it handed over. The window traits are
+/// [`OpenGLWindowDelegate`](crate::window::OpenGLWindowDelegate) and, with `xplm440`,
+/// `PanelGraphicsWindowDelegate` and `BrowserWindowDelegate`.
 ///
 /// Both X-Plane APIs this crate wraps spell the answer "return true to consume", but
 /// [`WindowDelegate`](crate::window::WindowDelegate)'s methods return a bool with the
@@ -822,7 +827,7 @@ pub enum EventDisposition {
 impl EventDisposition {
     /// The SDK's answer: these callbacks return true to consume the event and false to
     /// let X-Plane process it.
-    fn as_xplm(self) -> c_int {
+    pub(crate) fn as_xplm(self) -> c_int {
         match self {
             EventDisposition::Consume => 1,
             EventDisposition::Propagate => 0,
@@ -1041,22 +1046,10 @@ pub enum Error {
     /// A string X-Plane takes as a C string contained a NUL byte.
     #[error(transparent)]
     Nul(#[from] std::ffi::NulError),
-    /// A JS function name was refused before the call, for the reason in `{0}`.
-    ///
-    /// X-Plane documents no rules for these names and no feedback for a bad one beyond a
-    /// line in Log.txt, but a name the page cannot write is not a function: these are reached
-    /// as `xplane.<name>(arg)`, so the name has to be a JavaScript identifier.
-    #[error("invalid browser function name: {0}")]
-    InvalidJsFunctionName(&'static str),
-    /// A name was already registered as a JS function on this device, so registering it
-    /// again would be silently thrown away: X-Plane keeps the first registration and reports
-    /// the second to the plugin's error callback.
-    ///
-    /// Refusing here turns that into an error a plugin can see. It is per device, because
-    /// every device has its own `xplane.*` namespace and the same name on two devices is
-    /// perfectly good.
-    #[error("browser function {0} is already registered")]
-    JsFunctionNameTaken(String),
+    /// Adding a JavaScript function failed for some underlying reason.
+    #[cfg(feature = "xplm440")]
+    #[error(transparent)]
+    AddJsError(#[from] crate::js::Error),
     /// [`Avionics::bind_to`] found no screen in that object for this device, so X-Plane made no
     /// binding and there is nothing to release.
     ///
@@ -1163,7 +1156,7 @@ pub struct Avionics<O: Ownership, C: ContentOf<O>> {
     // The record type lives with the browser callbacks that read it, and its own docs say why
     // every entry is boxed on its own; all this says is that the handle owns the list.
     #[cfg(feature = "xplm440")]
-    js_functions: browser::JsRegistrations,
+    js_functions: JsRegistrations,
     /// This device's touch handler, if it has one, at the address the registration names.
     ///
     /// Owned by the handle rather than by the delegate because setting a handler takes `&self`,
