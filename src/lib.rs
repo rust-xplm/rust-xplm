@@ -93,6 +93,8 @@ pub mod panel;
 pub mod plugin;
 /// Scenery object loading and library access
 pub mod scenery;
+/// Screen-global operations (monitor bounds, mouse coordinates)
+pub mod screen;
 /// In-memory PCM sound playback
 pub mod sound;
 /// X-Plane and XPLM version info

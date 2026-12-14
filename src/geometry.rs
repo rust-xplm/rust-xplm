@@ -17,7 +17,7 @@
 //!
 
 /// A 2-dimensional rectangle
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Hash, Eq, PartialEq)]
 pub struct Rect<N> {
     /// The top coordinate
     top: N,
