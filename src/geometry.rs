@@ -2,8 +2,7 @@
 //! User interface geometry and 3-D/geographic coordinates
 //!
 //! The 2D coordinate system in X-Plane has its origin in the lower left corner of the window.
-//! Its units are pixels. [More information about X-Plane's coordinate systems is available
-//! here](http://www.xsquawkbox.net/xpsdk/mediawiki/ScreenCoordinates).
+//! Its units are pixels.
 //!
 //! The crate's 3-D APIs use the types at the bottom of this module:
 //! [`Vector3`](crate::geometry::Vector3) for a position, offset or direction in
