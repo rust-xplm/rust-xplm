@@ -295,7 +295,7 @@ impl From<LoopResult> for f32 {
         match lr {
             LoopResult::Deactivate => 0f32,
             LoopResult::Seconds(secs) => secs,
-            LoopResult::Loops(loops) => -1.0f32 * (loops as f32),
+            LoopResult::Loops(loops) => -(loops as f32),
         }
     }
 }

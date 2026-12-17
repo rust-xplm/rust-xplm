@@ -118,9 +118,7 @@ pub mod window;
 pub fn debug<S: Into<String>>(message: S) {
     match CString::new(message.into()) {
         Ok(message_c) => unsafe { XPLMDebugString(message_c.as_ptr()) },
-        Err(_) => unsafe {
-            XPLMDebugString("[xplm] Invalid debug message\n\0".as_ptr() as *const _)
-        },
+        Err(_) => unsafe { XPLMDebugString(c"[xplm] Invalid debug message\n".as_ptr()) },
     }
 }
 
@@ -137,7 +135,7 @@ macro_rules! debug {
         #[allow(unused_unsafe)] // Disable unnecessary unsafe block warning when embedded in unsafe function
         match std::ffi::CString::new(formatted_string) {
             Ok(c_str) => unsafe { $crate::XPLMDebugString(c_str.as_ptr()) },
-            Err(_) => unsafe { $crate::XPLMDebugString("[xplm] Invalid debug message\n\0".as_ptr() as *const _) }
+            Err(_) => unsafe { $crate::XPLMDebugString(c"[xplm] Invalid debug message\n".as_ptr()) }
         }
     });
 }
@@ -153,7 +151,7 @@ macro_rules! debugln {
         #[allow(unused_unsafe)] // Disable unnecessary unsafe block warning when embedded in unsafe function
         match std::ffi::CString::new(formatted_string) {
             Ok(c_str) => unsafe { $crate::XPLMDebugString(c_str.as_ptr()) },
-            Err(_) => unsafe { $crate::XPLMDebugString("[xplm] Invalid debug message\n\0".as_ptr() as *const _) }
+            Err(_) => unsafe { $crate::XPLMDebugString(c"[xplm] Invalid debug message\n".as_ptr()) }
         }
     });
 }
@@ -173,8 +171,6 @@ pub fn speak<S: Into<String>>(msg: S) {
         Ok(msg) => unsafe {
             xplm_sys::XPLMSpeakString(msg.as_ptr());
         },
-        Err(_) => unsafe {
-            crate::XPLMDebugString("[xplm] Invalid speak message\n\0".as_ptr() as *const _)
-        },
+        Err(_) => unsafe { crate::XPLMDebugString(c"[xplm] Invalid speak message\n".as_ptr()) },
     }
 }

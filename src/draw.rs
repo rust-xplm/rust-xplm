@@ -107,9 +107,9 @@ pub enum Phase {
 
 impl Phase {
     /// Converts this phase into an XPLMDrawingPhase and a 0 for after or 1 for before
-    fn to_xplm(&self) -> xplm_sys::XPLMDrawingPhase {
+    fn to_xplm(self) -> xplm_sys::XPLMDrawingPhase {
         use self::Phase::*;
-        let phase = match *self {
+        let phase = match self {
             AfterPanel => xplm_sys::xplm_Phase_Panel,
             AfterGauges => xplm_sys::xplm_Phase_Gauges,
             AfterWindows => xplm_sys::xplm_Phase_Window,
