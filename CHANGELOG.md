@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.1 - 2026-12-17
+
+`GraphicsContext::draw_calls` is now safe. It always checks the index values
+of every batch against the mesh's vertices, and an index that fetches outside
+them is refused with the new `Error::BatchFetchOutOfRange`, which names the
+batch, the index, the offset and the vertex count. Previously the index values
+were only checked in debug builds, and that check panicked, which is what made
+the call `unsafe` in release builds.
+
+The old behavior moved to `GraphicsContext::draw_calls_unchecked`. It is still
+`unsafe`: in release builds it skips the index-value scan, for callers whose
+indices come from a known in-range source, such as ImGui's own graphics
+backend. Debug builds still run the scan and panic.
+
 ## 0.5.0 - 2026-12-15
 
 This release moves the crate onto xplm-sys 0.6.0, which bundles the X-Plane

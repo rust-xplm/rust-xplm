@@ -388,7 +388,8 @@ fn the_mesh_struct_is_built_from_the_slice_lengths() {
     let texture = stub_texture();
     let mut surface = root();
     let mesh = quad();
-    unsafe { surface.draw_calls(&mesh, &[batch(&texture, 0, 6)]) }
+    surface
+        .draw_calls(&mesh, &[batch(&texture, 0, 6)])
         .expect("two triangles inside a four-index mesh");
 
     let seen = only_batch();
@@ -419,7 +420,8 @@ fn vertex_data_that_is_not_whole_vertices_is_refused() {
         indices: &QUAD_INDICES,
     };
 
-    let error = unsafe { surface.draw_calls(&ragged, &[batch(&texture, 0, 3)]) }
+    let error = surface
+        .draw_calls(&ragged, &[batch(&texture, 0, 3)])
         .expect_err("18 floats is not a whole number of vertices");
     assert!(
         matches!(error, Error::MeshNotStrided { floats } if floats == 18),
@@ -433,7 +435,7 @@ fn vertex_data_that_is_not_whole_vertices_is_refused() {
 
 /// Two batches, so a nonzero `vtx_offset` is asserted as well as a zero one. Both are legal: the
 /// mesh has four vertices, and the second batch reads indices 0, 1 and 2 with a base of 1, which
-/// reaches vertex 3 and no further. That matters in a debug build, where the fetch is checked.
+/// reaches vertex 3 and no further. The safe `draw_calls` checks that fetch in every build.
 #[test]
 fn a_batch_carries_its_texture_its_clip_and_its_three_counts() {
     let _guard = serialized();
@@ -444,7 +446,8 @@ fn a_batch_carries_its_texture_its_clip_and_its_three_counts() {
     let mut surface = root();
     let mut shifted = batch(&texture, 0, 3);
     shifted.vtx_offset = 1;
-    unsafe { surface.draw_calls(&quad(), &[batch(&texture, 3, 3), shifted]) }
+    surface
+        .draw_calls(&quad(), &[batch(&texture, 3, 3), shifted])
         .expect("both windows are inside the mesh");
 
     let seen = only_batch().calls;
@@ -483,7 +486,9 @@ fn the_scissor_is_handed_over_without_being_ordered_or_weeded() {
     inverted.scissor = [80.0, 10.0, 20.0, 60.0];
     let mut empty = batch(&texture, 0, 3);
     empty.scissor = [12.0, 12.0, 12.0, 40.0];
-    unsafe { surface.draw_calls(&quad(), &[inverted, empty]) }.expect("two whole triangles");
+    surface
+        .draw_calls(&quad(), &[inverted, empty])
+        .expect("two whole triangles");
 
     let scissors = only_batch()
         .calls
@@ -509,7 +514,8 @@ fn a_window_past_the_index_buffer_names_the_batch_and_both_numbers() {
     let texture = stub_texture();
     let mut surface = root();
     // Two indices exist at `idx_offset` 4, and the batch asks for four.
-    let error = unsafe { surface.draw_calls(&quad(), &[batch(&texture, 4, 4)]) }
+    let error = surface
+        .draw_calls(&quad(), &[batch(&texture, 4, 4)])
         .expect_err("six indices cannot serve an offset of 4 plus 4");
     assert!(
         matches!(error, Error::BatchOutOfRange { index, what, given, limit }
@@ -518,7 +524,8 @@ fn a_window_past_the_index_buffer_names_the_batch_and_both_numbers() {
     );
 
     // The same window at the far edge of `u32` cannot wrap into a passing comparison.
-    let error = unsafe { surface.draw_calls(&quad(), &[batch(&texture, u32::MAX, 4)]) }
+    let error = surface
+        .draw_calls(&quad(), &[batch(&texture, u32::MAX, 4)])
         .expect_err("an offset at the top of u32 is still outside six indices");
     assert!(
         matches!(error, Error::BatchOutOfRange { given, limit, .. }
@@ -536,7 +543,8 @@ fn a_batch_that_is_not_whole_triangles_is_refused_and_named() {
     let mut surface = root();
     let good = batch(&texture, 0, 3);
     let bad = batch(&texture, 0, 4);
-    let error = unsafe { surface.draw_calls(&quad(), &[good, bad]) }
+    let error = surface
+        .draw_calls(&quad(), &[good, bad])
         .expect_err("four indices is not a number of triangles");
     assert!(
         matches!(error, Error::BatchNotTriangles { index, element_count }
@@ -559,7 +567,7 @@ fn one_bad_batch_draws_nothing_at_all() {
         batch(&texture, 0, 5),
         batch(&texture, 0, 3),
     ];
-    assert!(unsafe { surface.draw_calls(&quad(), &batches) }.is_err());
+    assert!(surface.draw_calls(&quad(), &batches).is_err());
 
     assert!(
         textures().drawn.is_empty(),
@@ -579,10 +587,14 @@ fn zero_is_a_count_xplane_answers_itself() {
 
     let texture = stub_texture();
     let mut surface = root();
-    unsafe { surface.draw_calls(&quad(), &[batch(&texture, 0, 0)]) }.expect("zero is not an error");
+    surface
+        .draw_calls(&quad(), &[batch(&texture, 0, 0)])
+        .expect("zero is not an error");
     assert_eq!(only_batch().calls[0].element_count, 0);
 
-    unsafe { surface.draw_calls(&quad(), &[]) }.expect("an empty list is not an error either");
+    surface
+        .draw_calls(&quad(), &[])
+        .expect("an empty list is not an error either");
     let drawn = textures().drawn.clone();
     assert_eq!(
         drawn[1].count, 0,
@@ -593,9 +605,7 @@ fn zero_is_a_count_xplane_answers_itself() {
 
 /// `vtx_offset` is the absurd value a test can reach: an `idx_offset` or `element_count` too big
 /// for a `c_int` is also outside any index buffer a test can hold, so the window check answers
-/// first. The batch reads no indices, which keeps the same answer in both build modes - a debug
-/// build has an empty window to scan and goes straight to the conversion, and a release build
-/// never scans.
+/// first. The conversion refuses the value before the index scan runs, in every build mode.
 #[test]
 fn a_value_too_large_for_a_c_int_names_its_argument() {
     let _guard = serialized();
@@ -605,8 +615,9 @@ fn a_value_too_large_for_a_c_int_names_its_argument() {
     let mut surface = root();
     let mut call = batch(&texture, 0, 0);
     call.vtx_offset = u32::MAX;
-    let error =
-        unsafe { surface.draw_calls(&quad(), &[call]) }.expect_err("u32::MAX is not a c_int");
+    let error = surface
+        .draw_calls(&quad(), &[call])
+        .expect_err("u32::MAX is not a c_int");
     assert!(
         matches!(error, Error::TooLarge { argument, value }
         if argument == "vtx_offset" && value == u64::from(u32::MAX)),
@@ -614,23 +625,48 @@ fn a_value_too_large_for_a_c_int_names_its_argument() {
     );
 }
 
-/// The debug scan adds `vtx_offset` to each index it reads, and the sum has to be widened. A
-/// `vtx_offset` near the top of `u32` would otherwise overflow inside the check that exists to
-/// report it. The window starts at index 1 so the first fetch is the one that would wrap, and the
-/// `expected` message is what says it was the scan that refused it. A release build never scans,
-/// which is why this test is debug-only and the call is `unsafe` either way.
+/// The scan adds `vtx_offset` to each index it reads, and a fetch outside the vertices is refused
+/// with an error that names the batch, the index, the offset and the vertex count. The window
+/// starts at index 1, so the first fetch is the one that fails.
+#[test]
+fn an_index_that_fetches_outside_the_vertices_is_refused_and_named() {
+    let _guard = serialized();
+    reset();
+
+    let texture = stub_texture();
+    let mut surface = root();
+    // The mesh has four vertices, and the batch reads indices 1, 2 and 2 with a base of 4, so
+    // the first fetch is vertex 5.
+    let mut call = batch(&texture, 1, 3);
+    call.vtx_offset = 4;
+    let error = surface
+        .draw_calls(&quad(), &[call])
+        .expect_err("vertex 5 is outside a mesh of four vertices");
+    assert!(
+        matches!(error, Error::BatchFetchOutOfRange { index, value, vtx_offset, fetch, limit }
+        if index == 0 && value == 1 && vtx_offset == 4 && fetch == 5 && limit == 4),
+        "{error}"
+    );
+    assert!(
+        !calls().contains(&"XPLMDrawCalls"),
+        "a refused call never reaches X-Plane"
+    );
+}
+
+/// A debug build runs the scan even for the unchecked call, so a plugin that ignores the
+/// `Result` still meets the bug at the call rather than in the driver.
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "draw_calls: batch 0 fetches vertex 1")]
-fn a_vtx_offset_at_the_top_of_u32_panics_rather_than_overflowing() {
+#[should_panic(expected = "draw_calls_unchecked: batch 0 fetches index 1 plus vtx_offset 4")]
+fn draw_calls_unchecked_still_scans_in_debug_builds() {
     let _guard = serialized();
     reset();
 
     let texture = stub_texture();
     let mut surface = root();
     let mut call = batch(&texture, 1, 3);
-    call.vtx_offset = u32::MAX;
-    _ = unsafe { surface.draw_calls(&quad(), &[call]) };
+    call.vtx_offset = 4;
+    _ = unsafe { surface.draw_calls_unchecked(&quad(), &[call]) };
 }
 
 // ---- Recordings ------------------------------------------------------
@@ -647,7 +683,7 @@ fn a_recording_holds_the_textures_it_was_given() {
     let batches = vec![batch(&texture, 0, 6)];
 
     let drawing = RetainedDrawing::<PlaceUnrotated>::try_record(|g| -> Result<(), Error> {
-        unsafe { g.draw_calls(&quad(), &batches) }
+        g.draw_calls(&quad(), &batches)
     })
     .expect("a batch of two triangles records");
 
@@ -688,7 +724,7 @@ fn one_texture_in_two_batches_is_held_once() {
     let batches = vec![batch(&texture, 0, 3), batch(&texture, 3, 3)];
 
     let drawing = RetainedDrawing::<PlaceUnrotated>::try_record(|g| -> Result<(), Error> {
-        unsafe { g.draw_calls(&quad(), &batches) }
+        g.draw_calls(&quad(), &batches)
     })
     .expect("two batches of one mesh record as one call");
 

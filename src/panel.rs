@@ -322,6 +322,32 @@ pub enum Error {
         /// The count that is not a multiple of three.
         element_count: u32,
     },
+
+    /// A batch that fetches a vertex outside the mesh's vertices. `XPLMDrawCalls` adds
+    /// `vtx_offset` to every index it reads, and the sum is what the vertex assembler indexes
+    /// with. Out of range, the driver reads past its own copy of the vertex buffer, and nothing
+    /// can be reported afterwards. [`GraphicsContext::draw_calls`] checks every fetch and
+    /// answers with this error; [`GraphicsContext::draw_calls_unchecked`] skips the scan.
+    ///
+    /// The batch, the index, the offset and the vertex count are all named, because a frame with
+    /// two hundred batches is not helped by "an index is bad".
+    #[error(
+        "batch {index} fetches index {value} plus vtx_offset {vtx_offset} = {fetch}, and the \
+             mesh has {limit} vertices"
+    )]
+    BatchFetchOutOfRange {
+        /// Which batch, counting from zero in the order it was given.
+        index: usize,
+        /// The index value the batch fetched.
+        value: u16,
+        /// The offset `XPLMDrawCalls` adds to every index the batch fetches.
+        vtx_offset: u32,
+        /// The sum `XPLMDrawCalls` fetches with. Added in `u64`, so a large index and a large
+        /// offset cannot wrap into a comparison that passes.
+        fetch: u64,
+        /// How many vertices the mesh has.
+        limit: u64,
+    },
 }
 
 /// Runs one panel-graphics frame: builds the root surface, lends a borrow of it to `f`,

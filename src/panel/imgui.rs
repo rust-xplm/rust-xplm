@@ -71,7 +71,7 @@
 //!     .expect("a translate of two finite numbers")
 //!     .scale(1.0, -1.0)
 //!     .expect("a Y flip of -1.0 is not a zero scale")
-//!     .perform(|scope| unsafe { scope.draw_calls(mesh, calls) });
+//!     .perform(|scope| scope.draw_calls(mesh, calls));
 //! # let _ = batches;
 //! # }
 //! ```
@@ -124,24 +124,30 @@
 //! # Two tiers of checking
 //!
 //! A batch is made of offsets, and X-Plane uses them unchecked. It "draws `element_count` indices
-//! starting at `idx_offset`", and adds `vtx_offset` to each index it fetches. So
-//! [`GraphicsContext::draw_calls`] checks whatever one integer comparison per batch can settle. A
-//! count that will not fit a `c_int` is refused as the rest of this module refuses one.
+//! starting at `idx_offset`", and adds `vtx_offset` to each index it fetches. So both
+//! [`GraphicsContext::draw_calls`] and [`GraphicsContext::draw_calls_unchecked`] check whatever
+//! one integer comparison per batch can settle. A count that will not fit a `c_int` is refused as
+//! the rest of this module refuses one.
 //!
 //! One bad batch fails the whole call and nothing is drawn. Skipping it instead would leave a frame
 //! with a hole in it, which looks like a bug in the plugin's own drawing.
 //!
-//! The index values are not checked in a release build. `XPLMDrawCalls` "uploads the mesh only
-//! once" and passes both buffers to GL as they are, so the fetch is the GPU's. An index outside
-//! the vertices is the driver reading past its own copy. It faults, and no `Err` can report it
-//! afterwards. Checking every index would mean scanning a draw list of thousands of them, once per
-//! frame. That is the scan batching exists to avoid, and ImGui's lists are already in range.
-//! Hand-rolled batches are the case that is not, so the obligation is written on
-//! [`GraphicsContext::draw_calls`] and the call is `unsafe`.
+//! The two methods differ in what they do with the index values.
+//! [`GraphicsContext::draw_calls`] scans every one of them, and an index that fetches outside the
+//! vertices answers [`Error::BatchFetchOutOfRange`], naming the batch, the index and the vertex
+//! count.
 //!
-//! A debug build does run that scan, and panics naming the batch, the index and the count. It is a
-//! development aid, not a second contract: the release build has no scan, so the obligation and the
-//! `unsafe` stand either way.
+//! [`GraphicsContext::draw_calls_unchecked`] skips the scan. `XPLMDrawCalls` "uploads the mesh
+//! only once" and passes both buffers to GL as they are, so the fetch is the GPU's: an index
+//! outside the vertices is the driver reading past its own copy. It faults, and no `Err` can
+//! report it afterwards. One comparison per index is cheap, but a frame's draw list runs to
+//! thousands of them, so the call exists for indices from a known in-range source, such as
+//! ImGui's own graphics backend. Hand-rolled batches are the case that is not, so the call is
+//! `unsafe` and the obligation is written on it.
+//!
+//! A debug build runs the scan even for the unchecked call, and panics naming the batch, the
+//! index and the count. It is a development aid, not a second contract: the release build has no
+//! scan, so the obligation and the `unsafe` stand either way.
 
 use super::context::{ClipTarget, GraphicsContext, Unrotated};
 use super::retained::Resource;
@@ -272,8 +278,6 @@ impl DrawCall {
                 element_count: self.element_count,
             });
         }
-        #[cfg(debug_assertions)]
-        mesh.assert_draw_call_indices(self, index);
         Ok(xplm_sys::XPLMDrawCall_t {
             tex_ref: self.texture.handle.as_ptr(),
             scissors: self.scissor,
@@ -288,8 +292,8 @@ impl DrawCall {
 ///
 /// Both counts X-Plane reads are taken from the slice lengths, so the C struct cannot disagree with
 /// the buffers it points at. That is all of `XPLMMesh_t`'s documented precondition, and it is
-/// unnameable here. The offsets in a [`DrawCall`] are the part that can still disagree, so they
-/// are checked.
+/// unnameable here. The offsets and index values in a [`DrawCall`] are the part that can still
+/// disagree, so they are checked.
 #[derive(Debug, Clone, Copy)]
 pub struct Mesh<'a> {
     /// Vertex data, five floats per vertex: `pos.x`, `pos.y`, `uv.x`, `uv.y`, then the packed
@@ -325,33 +329,32 @@ impl Mesh<'_> {
         })
     }
 
-    /// Panics if an index in one batch's window fetches outside the vertices. Debug builds only.
+    /// Checks that every index in one batch's window, plus that batch's `vtx_offset`, stays
+    /// within the mesh's vertices.
     ///
     /// The window was already checked by [`DrawCall::to_raw`], so the slice below is in bounds;
-    /// what is left is the values inside it, which is the part `draw_calls` normally declares
-    /// instead of reading. Panicking rather than returning `Err` is deliberate: the scan runs while
-    /// the batches are being converted, so a plugin that ignores the returned `Result` still meets
-    /// the bug at the call, before X-Plane is reached, rather than in the driver on a user's
-    /// machine.
-    #[cfg(debug_assertions)]
-    fn assert_draw_call_indices(&self, call: &DrawCall, batch: usize) {
+    /// what is left is the values inside it. The scan runs while the batches are being converted,
+    /// so a refused batch is answered at the call, before X-Plane is reached, rather than in the
+    /// driver on a user's machine.
+    fn check_draw_call_indices(&self, call: &DrawCall, batch: usize) -> Result<(), Error> {
         let vertices = (self.vertices.len() / FLOATS_PER_VERTEX) as u64;
         let start = call.idx_offset as usize;
         let end = start + call.element_count as usize;
-        for index in &self.indices[start..end] {
-            // Both sides of the fetch are `u64`. The addition cannot overflow here, because the
-            // indices are `u16` and `to_raw` already refused a mesh with more vertices than a
-            // `c_int` holds - but a wrapped sum would be a check that passes, and that is worth
-            // neither relying on nor re-deriving.
-            let fetch = u64::from(*index) + u64::from(call.vtx_offset);
-            debug_assert!(
-                fetch < vertices,
-                "draw_calls: batch {batch} fetches vertex {index} plus vtx_offset {vtx}, and the \
-                 mesh has {vertices} vertices - a release build does not run this check, so the \
-                 same batch makes the driver read past its copy of the buffer",
-                vtx = call.vtx_offset,
-            );
+        for value in &self.indices[start..end] {
+            // The sum is added in `u64`, so a large index and a large `vtx_offset` cannot wrap
+            // into a comparison that passes.
+            let fetch = u64::from(*value) + u64::from(call.vtx_offset);
+            if fetch >= vertices {
+                return Err(Error::BatchFetchOutOfRange {
+                    index: batch,
+                    value: *value,
+                    vtx_offset: call.vtx_offset,
+                    fetch,
+                    limit: vertices,
+                });
+            }
         }
+        Ok(())
     }
 }
 
@@ -368,28 +371,89 @@ impl<P: ClipTarget> GraphicsContext<'_, Unrotated, P> {
     /// An empty `calls` is what X-Plane calls a no-op: `inCount = 0`. A batch whose
     /// `element_count` is zero is a no-op for that batch.
     ///
+    /// Every index in every batch is checked against the mesh's vertices, and one that fetches
+    /// outside them refuses the call with [`Error::BatchFetchOutOfRange`]. The scan is one
+    /// comparison per index, so if the indices come from a known in-range source, such as ImGui's
+    /// own graphics backend, [`GraphicsContext::draw_calls_unchecked`] skips it.
+    ///
     /// # Errors
     ///
     /// [`Error::MeshNotStrided`] if `mesh`'s vertex slice is not a whole number of vertices, and
     /// [`Error::TooLarge`] for a count or offset above `i32::MAX`.
     ///
     /// [`Error::BatchOutOfRange`] for a batch whose `idx_offset` plus `element_count` reaches past
-    /// `mesh.indices`, and [`Error::BatchNotTriangles`] for one whose `element_count` is not a
-    /// multiple of three. Both name the batch, because a frame with two hundred of them is not
-    /// helped by "an offset is bad". Either one refuses the call, and nothing is drawn.
+    /// `mesh.indices`, [`Error::BatchNotTriangles`] for one whose `element_count` is not a multiple
+    /// of three, and [`Error::BatchFetchOutOfRange`] for one whose indices, plus its `vtx_offset`,
+    /// fetch outside `mesh.vertices`. All three name the batch, because a frame with two hundred of
+    /// them is not helped by "an offset is bad". Any one of them refuses the call, and nothing is
+    /// drawn.
+    ///
+    /// ```rust
+    /// # use xplm::panel::{DrawCall, GraphicsContext, Mesh, Unrotated};
+    /// # fn frame(
+    /// #     g: &mut GraphicsContext<'_, Unrotated>,
+    /// #     mesh: &Mesh<'_>,
+    /// #     calls: &[DrawCall],
+    /// # ) {
+    /// // The `Result` covers every check, the index values included. `perform` hands
+    /// // back whatever the closure returned, so the call's own `Result` comes out with it.
+    /// let batches = g
+    ///     .transform()
+    ///     .scale(1.0, -1.0)
+    ///     .expect("a Y flip of -1.0 is not a zero scale")
+    ///     .perform(|scope| scope.draw_calls(mesh, calls));
+    /// # let _ = batches;
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # use xplm::geometry::Point;
+    /// # use xplm::panel::{DrawCall, GraphicsContext, Mesh, Unrotated};
+    /// # fn frame(g: &mut GraphicsContext<'_, Unrotated>, mesh: &Mesh<'_>, calls: &[DrawCall]) {
+    /// // Does not compile: every batch carries a scissor rectangle, and this scope is rotated.
+    /// g.transform()
+    ///     .rotate(Point::from_xy(100.0, 100.0), 30.0)
+    ///     .expect("a fixed rotation")
+    ///     .perform(|inner| inner.draw_calls(mesh, calls));
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # use xplm::panel::{DrawCall, GraphicsContext, Mesh, Unrotated};
+    /// # fn frame(g: &mut GraphicsContext<'_, Unrotated>, mesh: &Mesh<'_>, calls: &[DrawCall]) {
+    /// // Does not compile: inside a stencil-mask window geometry goes to the stencil buffer, so
+    /// // there is no clip in force for a batch's own scissor to be narrowed by.
+    /// g.setup_stencil_mask(0b0000_0001, 0b0000_0001, |stencil| {
+    ///     stencil.draw_calls(mesh, calls);
+    /// });
+    /// # }
+    /// ```
+    pub fn draw_calls(&mut self, mesh: &Mesh<'_>, calls: &[DrawCall]) -> Result<(), Error> {
+        self.draw_calls_inner(mesh, calls, true)
+    }
+
+    /// Draws `calls` against `mesh`, skipping the check of the index values.
+    ///
+    /// This is [`GraphicsContext::draw_calls`] with the per-index scan removed, and everything
+    /// else the same: the offsets are still checked, they answer the same errors, and one bad
+    /// batch fails the whole call. The scan is one comparison per index, and a frame's draw list
+    /// runs to thousands of them, so this call exists for indices from a known in-range source,
+    /// such as ImGui's own graphics backend. When in doubt, call [`GraphicsContext::draw_calls`].
     ///
     /// # Safety
     ///
     /// Every index in `mesh.indices[idx_offset .. idx_offset + element_count]`, plus that batch's
     /// `vtx_offset`, must be less than `mesh.vertices.len() / 5`.
     ///
-    /// A debug build also scans the values, and panics naming the batch, the index and the vertex
-    /// count. A release build does not: a frame's draw list runs to thousands of indices, and that
-    /// scan is not worth paying for there. Out of range, the indices are the vertex assembler
-    /// reading past the driver's copy of the vertex buffer. It faults inside the driver and takes
-    /// the rendering context with it, so X-Plane goes too. Nothing is logged, and no `Err` can
-    /// arrive afterwards. ImGui builds lists whose indices are already in range. Hand-rolled
-    /// batches may not be, so the promise is the caller's and the call is `unsafe`.
+    /// Out of range, the indices are the vertex assembler reading past the driver's copy of the
+    /// vertex buffer. It faults inside the driver and takes the rendering context with it, so
+    /// X-Plane goes too. Nothing is logged, and no `Err` can arrive afterwards. ImGui builds lists
+    /// whose indices are already in range. Hand-rolled batches may not be, so the promise is the
+    /// caller's and the call is `unsafe`.
+    ///
+    /// A debug build runs the scan here too, and panics naming the batch, the index and the vertex
+    /// count. It is a development aid, not a second contract: the release build has no scan, so
+    /// the promise and the `unsafe` stand either way.
     ///
     /// ```rust
     /// # use xplm::panel::{DrawCall, GraphicsContext, Mesh, Unrotated};
@@ -405,39 +469,47 @@ impl<P: ClipTarget> GraphicsContext<'_, Unrotated, P> {
     ///     .transform()
     ///     .scale(1.0, -1.0)
     ///     .expect("a Y flip of -1.0 is not a zero scale")
-    ///     .perform(|scope| unsafe { scope.draw_calls(mesh, calls) });
+    ///     .perform(|scope| unsafe { scope.draw_calls_unchecked(mesh, calls) });
     /// # let _ = batches;
     /// # }
     /// ```
-    ///
-    /// ```compile_fail
-    /// # use xplm::geometry::Point;
-    /// # use xplm::panel::{DrawCall, GraphicsContext, Mesh, Unrotated};
-    /// # fn frame(g: &mut GraphicsContext<'_, Unrotated>, mesh: &Mesh<'_>, calls: &[DrawCall]) {
-    /// // Does not compile: every batch carries a scissor rectangle, and this scope is rotated.
-    /// g.transform()
-    ///     .rotate(Point::from_xy(100.0, 100.0), 30.0)
-    ///     .expect("a fixed rotation")
-    ///     .perform(|inner| unsafe { inner.draw_calls(mesh, calls) });
-    /// # }
-    /// ```
-    ///
-    /// ```compile_fail
-    /// # use xplm::panel::{DrawCall, GraphicsContext, Mesh, Unrotated};
-    /// # fn frame(g: &mut GraphicsContext<'_, Unrotated>, mesh: &Mesh<'_>, calls: &[DrawCall]) {
-    /// // Does not compile: inside a stencil-mask window geometry goes to the stencil buffer, so
-    /// // there is no clip in force for a batch's own scissor to be narrowed by.
-    /// g.setup_stencil_mask(0b0000_0001, 0b0000_0001, |stencil| {
-    ///     unsafe { stencil.draw_calls(mesh, calls) };
-    /// });
-    /// # }
-    /// ```
-    pub unsafe fn draw_calls(&mut self, mesh: &Mesh<'_>, calls: &[DrawCall]) -> Result<(), Error> {
+    pub unsafe fn draw_calls_unchecked(
+        &mut self,
+        mesh: &Mesh<'_>,
+        calls: &[DrawCall],
+    ) -> Result<(), Error> {
+        self.draw_calls_inner(mesh, calls, false)
+    }
+
+    /// The body both draw-call methods share. `check_indices` picks what happens to the index
+    /// values: `true` scans them and refuses with an error; `false` trusts the caller, but a debug
+    /// build still scans and panics, as a development aid.
+    fn draw_calls_inner(
+        &mut self,
+        mesh: &Mesh<'_>,
+        calls: &[DrawCall],
+        check_indices: bool,
+    ) -> Result<(), Error> {
         let raw_mesh = mesh.to_raw()?;
         let raw_calls = calls
             .iter()
             .enumerate()
-            .map(|(index, call)| call.to_raw(mesh, index))
+            .map(|(index, call)| {
+                let raw = call.to_raw(mesh, index)?;
+                if check_indices {
+                    mesh.check_draw_call_indices(call, index)?;
+                }
+                // A debug build scans the values even for the unchecked call, so a plugin that
+                // ignores the `Result` still meets the bug at the call, before X-Plane is
+                // reached, rather than in the driver on a user's machine.
+                #[cfg(debug_assertions)]
+                if !check_indices {
+                    if let Err(error) = mesh.check_draw_call_indices(call, index) {
+                        panic!("draw_calls_unchecked: {error}");
+                    }
+                }
+                Ok(raw)
+            })
             .collect::<Result<Vec<_>, Error>>()?;
         let count = positive(calls.len() as u64, "calls")?;
 
