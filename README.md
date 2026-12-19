@@ -108,19 +108,19 @@ capabilities or for supporting older versions of X-Plane:
 - The defaults enable features up to XPLM 4.4.0 (X-Plane 12.4.4+).
   This adds a dependency on the `unicode-ident` crate.
 - To enable features up to XPLM 4.3.0 (X-Plane 12.4.0+), add the following line to your `Cargo.toml`:
-  `xplm = { version = "0.5.1", default-features = false, features = ["xplm430"] }`
+  `xplm = { version = "0.5.2", default-features = false, features = ["xplm430"] }`
 - To enable features up to XPLM 4.2.0 (X-Plane 12.3.0+), add the following line to your `Cargo.toml`:
-  `xplm = { version = "0.5.1", default-features = false, features = ["xplm420"] }`
+  `xplm = { version = "0.5.2", default-features = false, features = ["xplm420"] }`
 - To enable features up to XPLM 4.1.0 (X-Plane 12.1.0+), add the following line to your `Cargo.toml`:
-  `xplm = { version = "0.5.1", default-features = false }`
+  `xplm = { version = "0.5.2", default-features = false }`
 - To enable automatically providing conversions to/from types in the `uom` crate,
-  enable the `uom_conv` feature: `xplm = { version = "0.5.1", features = ["uom_conv"] }`
+  enable the `uom_conv` feature: `xplm = { version = "0.5.2", features = ["uom_conv"] }`
   This adds dependencies on the `uom` and `num` crates.
 - To enable numeric dataref validation providers, enable the `number_validation` feature:
-  `xplm = { version = "0.5.1", features = ["number_validation"] }`
+  `xplm = { version = "0.5.2", features = ["number_validation"] }`
   This adds a dependency on the `num` crate.
 - To enable typed flight-initialization config builders (`flight::config`), enable the
-  `flight_config` feature: `xplm = { version = "0.5.1", features = ["flight_config"] }`
+  `flight_config` feature: `xplm = { version = "0.5.2", features = ["flight_config"] }`
   This also enables the `xplm430` feature, and adds dependencies on `serde` and `serde_json` crates.
 
 ## License

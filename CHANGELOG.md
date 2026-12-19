@@ -1,12 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.5.2 - 2026-12-19
 
 The web-view constructors no longer take a page at all, and the first navigation is
 explicitly the caller's decision: `BrowserCreateOptions` has lost its `url` field, and
-`Window::new_browser` has lost its `url` parameter - a minor API break for the next minor
-version bump. Both now create their web view with no page, and every page starts with
-`set_url`.
+`Window::new_browser` has lost its `url` parameter - a minor API break. Both now create
+their web view with no page, and every page starts with `set_url`.
 
 The change exists because X-Plane builds a page's `xplane.*` namespace when the page
 loads and refuses JS function registrations after that (discovered in testing; the SDK
@@ -15,7 +14,7 @@ before the caller could use it. `Window::add_js_function` and `Avionics::add_js_
 now report an attempt made after navigation with the new `js::Error::JsFunctionAfterNavigation`,
 instead of handing X-Plane a registration it will drop with a line in Log.txt.
 
-The page-lifecycle delegates change with them, in the same minor-breaking spirit:
+The page-lifecycle delegates change with them, in the same breaking spirit:
 `BrowserLoad::page_finished` and `BrowserWindowDelegate::page_finished` now return
 `Option<String>` instead of nothing. A `Some(script)` return is injected into the page
 once the callback returns - the only 100%-supported way to drive a page's initialization.
