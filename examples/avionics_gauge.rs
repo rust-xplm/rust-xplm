@@ -40,7 +40,7 @@ use xplm::scenery::Object;
 const DEVICE_ID: &str = "org.samcrow.xplm.example.gauge";
 
 /// The command whose key binding toggles this device's popup window.
-const COMMAND: &str = "org.samcrow.xplm.example.gauge_popup";
+const COMMAND: &str = "rust-xplm/example/gauge_popup";
 
 /// A `.obj` whose screen is marked `ATTR_cockpit_device` naming `DEVICE_ID`, which is what the
 /// binding matches, plus an `ATTR_manip_device` over the same mesh if clicks are wanted. Ship it
