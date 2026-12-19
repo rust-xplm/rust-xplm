@@ -42,7 +42,8 @@
 //! The 4.4 content types' half of the window tests: what a web-view window hands X-Plane at
 //! creation and what it deliberately does not, what the two page-lifecycle hooks deliver, what
 //! the four browser calls do to a window that is not a browser, and the `xplane.*` registration
-//! only a window's own entry point can install.
+//! rules - every window is created with no page and accepts registrations until the first
+//! `set_url` navigates it.
 //!
 //! The `XPLMReturnString` these tests need is the one already in `avionics::tests::browser`.
 //! Both environments return through the same `js::return_json`, and the test binary has room for
@@ -65,19 +66,19 @@ static LAST_URL: Mutex<Option<String>> = Mutex::new(None);
 static LAST_SCRIPT: Mutex<Option<String>> = Mutex::new(None);
 /// The ignore-cache flag the refresh stub last received.
 static LAST_IGNORE_CACHE: Mutex<Option<c_int>> = Mutex::new(None);
-/// Every `xplane.<name>` registration made through the window entry point, in order. Each entry
-/// carries the window it names. The `xplane.*` namespace is per window, and registering with the
-/// window's own entry point rather than the avionics one is what makes a function callable.
+/// Every `xplane.<name>` registration made through the window entry point, in order. Only a
+/// window created with no url can produce one: a window created with a url navigates at
+/// creation, and X-Plane accepts registrations only before that.
 static REGISTRATIONS: Mutex<Vec<RegisteredFunction>> = Mutex::new(Vec::new());
 
-/// One `XPLMWindowAddBrowserFunction`, as the stub saw it. The `refcon` is this crate's
-/// registration record, so a test calling back through a slot has to pass the pair.
+/// One `XPLMWindowAddBrowserFunction`, as the stub saw it. The `refcon` - this crate's
+/// registration record - is not kept: nothing here calls back through a slot any more, and the
+/// hook's answering is pinned by the avionics tests, which share the same `js_function_hook`.
 #[derive(Clone)]
 struct RegisteredFunction {
     window: usize,
     name: String,
     function: xplm_sys::XPLMBrowserCallback_f,
-    refcon: usize,
 }
 
 /// Copies a C string out of a stub argument. They all point into a caller's frame that is gone
@@ -123,14 +124,13 @@ pub unsafe extern "C" fn XPLMWindowAddBrowserFunction(
     in_window_id: XPLMWindowID,
     in_name: *const c_char,
     in_function: xplm_sys::XPLMBrowserCallback_f,
-    in_refcon: *mut c_void,
+    _in_refcon: *mut c_void,
 ) {
     saw("XPLMWindowAddBrowserFunction", in_window_id);
     record(&REGISTRATIONS).push(RegisteredFunction {
         window: in_window_id as usize,
         name: copied(in_name).unwrap_or_default(),
         function: in_function,
-        refcon: in_refcon as usize,
     });
 }
 
@@ -199,14 +199,15 @@ impl CreateWindowCall {
     }
 }
 
-/// Creates a browser window with the stubs scripted to accept it.
+/// Creates a browser window with the stubs scripted to accept it. Every window is created with
+/// no page - `new_browser` takes no url - so pointing one at a page is the test's decision,
+/// made with `set_url`, and the registration list is open until then.
 fn browser<D: BrowserWindowDelegate>(delegate: D) -> WindowRef {
     script_creation(true);
     Window::new_browser(
         geometry(),
         WindowLayer::FloatingWindows,
         WindowDecorations::None,
-        START_URL,
         delegate,
     )
     .expect("stubbed browser creation should be accepted")
@@ -241,6 +242,8 @@ impl BrowserWindowDelegate for Retrier {
         window
             .inject_script("window.retryQueued = true;")
             .expect("injecting from inside a page hook must not be refused");
+        // The window is still pageless, so this registration is accepted - the point of the
+        // step is that it runs from inside the hook without deadlocking or aborting.
         window
             .add_js_function("retryCount", |_id, _json| Some("1".to_string()))
             .expect("registering from inside a page hook must not be refused");
@@ -259,8 +262,9 @@ fn a_browser_window_hands_xplane_nothing_to_draw_and_two_page_callbacks() {
 
     assert_eq!(
         calls(),
-        vec!["XPLMCreateWindowEx", "XPLMWindowSetURL"],
-        "creating a browser window is the create plus the one url it is given"
+        vec!["XPLMCreateWindowEx"],
+        "creating a browser window is exactly one call - new_browser takes no url, so creation \
+         navigates nothing"
     );
     assert_eq!(
         call.content_type,
@@ -276,10 +280,9 @@ fn a_browser_window_hands_xplane_nothing_to_draw_and_two_page_callbacks() {
         call.load_finished.is_some() && call.load_error.is_some(),
         "both page-lifecycle slots must be filled, or the delegate never hears about a load"
     );
-    assert_eq!(
-        last_url().as_deref(),
-        Some(START_URL),
-        "the url the constructor was given must be the one the page is pointed at"
+    assert!(
+        last_url().is_none(),
+        "a window created by new_browser is pointed at nothing; set_url is a separate decision"
     );
     assert_eq!(
         call.refcon,
@@ -347,6 +350,46 @@ fn the_page_lifecycle_hooks_deliver_exactly_what_xplane_said() {
         ],
         "a finished load is not a success guarantee, so both hooks must arrive with their own \
          url. A null description must stay `None` rather than become an empty string."
+    );
+}
+
+/// A delegate that answers every finished navigation with a script - the shape the checklist
+/// example uses to call the page's own start-up function.
+struct Inserter;
+
+impl BrowserWindowDelegate for Inserter {
+    fn page_finished(&mut self, _window: &Window, _url: &str) -> Option<String> {
+        Some("window.injected = true;".to_string())
+    }
+}
+
+/// The script a finished navigation returns is injected into the window X-Plane named: this
+/// is how a plugin drives the page's initialization, the one moment the page's `xplane.*`
+/// namespace is guaranteed.
+#[test]
+fn a_page_finished_script_is_injected_into_the_window() {
+    let _guard = serialized();
+    reset();
+    let _window = browser(Inserter);
+    let call = captured_create();
+    record(&CALLS).clear();
+
+    call.page_finished(START_URL);
+
+    assert_eq!(
+        last_script().as_deref(),
+        Some("window.injected = true;"),
+        "the script the delegate returned must arrive at the injection call"
+    );
+    assert_eq!(
+        last_handle(),
+        Some(call.answered_with),
+        "and it must be injected into the window X-Plane named"
+    );
+    assert_eq!(
+        calls(),
+        vec!["XPLMWindowInjectScript"],
+        "the injection is the one call a script answer makes"
     );
 }
 
@@ -494,17 +537,63 @@ fn a_string_xplane_takes_as_a_c_string_is_refused_before_the_call() {
     );
 }
 
+/// X-Plane builds a page's `xplane.*` namespace when the page starts loading and refuses a JS
+/// function registration after that - a line in Log.txt, a report to the plugin's error
+/// callback, and a function the plugin believes it added. The first `set_url` is the window's
+/// first navigation, so the list is closed from there, and this crate's refusal - not
+/// X-Plane's silent drop - is what the caller gets. The closed list comes before the name is
+/// even looked at: a name no page could write is refused by the state, never by the name check.
 #[test]
-fn a_js_function_is_registered_on_the_window_s_own_entry_point() {
+fn a_window_that_has_navigated_refuses_js_functions() {
+    let _guard = serialized();
+    reset();
+    let window = browser(Silent { name: "web" });
+    window
+        .set_url(START_URL)
+        .expect("a browser window takes a url");
+    let created = calls();
+
+    let refused = window.add_js_function("bad name", |_id, _json| None);
+    assert!(
+        matches!(
+            &refused,
+            Err(Error::AddJsError(js::Error::JsFunctionAfterNavigation(name))) if name == "bad name"
+        ),
+        "the window has navigated, so the registration is refused here instead of being \
+         dropped by X-Plane, got {refused:?}",
+    );
+
+    assert_eq!(
+        calls(),
+        created,
+        "a refused registration must not reach X-Plane at all"
+    );
+    assert!(
+        registrations().is_empty(),
+        "and the host must have no record of one either"
+    );
+}
+
+/// The order a window that needs custom JavaScript has to use, and the state that keeps the
+/// registration open: every window is created with no page, so registrations are accepted -
+/// on this window's own entry point, because the avionics one takes the same `void *` and
+/// would register nothing this page can call - until the first `set_url` navigates and closes
+/// the list.
+#[test]
+fn a_window_accepts_js_functions_until_it_navigates() {
     let _guard = serialized();
     reset();
     let window = browser(Silent { name: "web" });
     let id = captured_create().answered_with;
-    record(&CALLS).clear();
+
+    assert!(
+        last_url().is_none(),
+        "a window created by new_browser is pointed at nothing"
+    );
 
     window
         .add_js_function("altitude", |_id, _json| Some("4200".to_string()))
-        .expect("a browser window takes a function");
+        .expect("a window with no page accepts registrations");
 
     let registered = registrations();
     assert_eq!(
@@ -525,193 +614,24 @@ fn a_js_function_is_registered_on_the_window_s_own_entry_point() {
         registered[0].function.is_some(),
         "with a callback to run, which is the only thing the page can invoke"
     );
-    assert_eq!(
-        calls(),
-        vec!["XPLMWindowAddBrowserFunction"],
-        "registering is exactly one call, and only ever the window's own"
-    );
-}
-
-#[test]
-fn each_registered_name_runs_its_own_handler_with_the_window_it_belongs_to() {
-    let _guard = serialized();
-    reset();
-    let window = browser(Silent { name: "web" });
-    let id = captured_create().answered_with;
 
     window
-        .add_js_function("altitude", move |reported, json| {
-            event(format!("js:altitude:{}:{json}", reported as usize));
-            Some("4200".to_string())
-        })
-        .expect("the first name should register");
-    window
-        .add_js_function("log", move |reported, json| {
-            event(format!("js:log:{}:{json}", reported as usize));
-            None
-        })
-        .expect("the second name should register");
-    let registered = registrations();
-    record(&EVENTS).clear();
+        .set_url(OTHER_URL)
+        .expect("a browser window takes a url");
 
-    for (entry, name) in [(&registered[0], "altitude"), (&registered[1], "log")] {
-        let json = CString::new("{\"want\":1}").expect("a test payload without a NUL byte");
-        let answer = unsafe {
-            entry
-                .function
-                .expect("a registration always carries its callback")(
-                id as XPLMWindowID,
-                json.as_ptr(),
-                entry.refcon as *mut c_void,
-            )
-        };
-        assert!(
-            !answer.is_null(),
-            "`{name}` must answer X-Plane with a pointer, never with NULL"
-        );
-    }
-
-    assert_eq!(
-        events(),
-        vec![
-            format!("js:altitude:{id}:{{\"want\":1}}"),
-            format!("js:log:{id}:{{\"want\":1}}"),
-        ],
-        "X-Plane's callback cannot say which name the page called, so one closure per name is \
-         the only way to tell - and what it reports about the window must be this window's handle"
-    );
-}
-
-#[test]
-fn a_handler_is_not_run_when_the_host_has_nothing_to_report() {
-    let _guard = serialized();
-    reset();
-    let window = browser(Silent { name: "web" });
-    let _id = captured_create().answered_with;
-
-    window
-        .add_js_function("altitude", |_id, _json| {
-            event("js:altitude:ran");
-            Some("4200".to_string())
-        })
-        .expect("the name should register");
-    let registered = registrations();
-    record(&EVENTS).clear();
-
-    let answer = unsafe {
-        registered[0]
-            .function
-            .expect("a registration always carries its callback")(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            registered[0].refcon as *mut c_void,
-        )
-    };
-
-    assert!(
-        !answer.is_null(),
-        "even with nothing to report, the page's Promise must be allowed to settle"
-    );
-    assert!(
-        events().is_empty(),
-        "a call naming no object is not a call to answer, got {:?}",
-        events()
-    );
-}
-
-#[test]
-fn a_name_registered_twice_on_one_window_is_refused() {
-    let _guard = serialized();
-    reset();
-    let window = browser(Silent { name: "web" });
-    let _id = captured_create().answered_with;
-
-    window
-        .add_js_function("altitude", |_id, _json| Some("1".to_string()))
-        .expect("the first registration should be accepted");
-    let again = window.add_js_function("altitude", |_id, _json| Some("2".to_string()));
-
+    let refused = window.add_js_function("log", |_id, _json| None);
     assert!(
         matches!(
-            &again,
-            Err(Error::AddJsError(js::Error::JsFunctionNameTaken(text))) if text == "altitude"
+            &refused,
+            Err(Error::AddJsError(js::Error::JsFunctionAfterNavigation(name))) if name == "log"
         ),
-        "X-Plane keeps the first registration and drops the second silently, leaving the plugin \
-         holding a function it believes it added, got {again:?}",
+        "set_url is the window's first navigation, so the registration is refused, got \
+         {refused:?}",
     );
     assert_eq!(
         registrations().len(),
         1,
-        "the refusal must mean nothing reached X-Plane the second time"
-    );
-}
-
-#[test]
-fn two_windows_keep_their_own_xplane_namespace() {
-    let _guard = serialized();
-    reset();
-    let first = browser(Silent { name: "web-a" });
-    let first_id = captured_create().answered_with;
-    let second = browser(Silent { name: "web-b" });
-    let second_id = captured_create().answered_with;
-
-    first
-        .add_js_function("altitude", |_id, _json| Some("1".to_string()))
-        .expect("the first window takes the name");
-    second
-        .add_js_function("altitude", |_id, _json| Some("2".to_string()))
-        .expect("the second window takes the same name");
-
-    let registered = registrations();
-    assert_eq!(
-        registered.len(),
-        2,
-        "the namespace is per window, so the same name on two windows is perfectly good"
-    );
-    assert_eq!(
-        (registered[0].window, registered[1].window),
-        (first_id, second_id),
-        "and each registration must name the window it was made on"
-    );
-}
-
-#[test]
-fn a_name_the_page_cannot_write_is_refused_before_the_call() {
-    let _guard = serialized();
-    reset();
-    let window = browser(Silent { name: "web" });
-    let created = calls();
-
-    for (name, reason) in [
-        ("", "must not be empty"),
-        ("1bad", "must start with a letter, `_` or `$`"),
-        (
-            "spaced name",
-            "must contain only characters a JavaScript identifier may hold",
-        ),
-        (
-            "__proto__",
-            "must not be `__proto__`, which would redefine the object instead of a function",
-        ),
-        (
-            "nul\0inside",
-            "must contain only characters a JavaScript identifier may hold",
-        ),
-    ] {
-        let refused = window.add_js_function(name, |_id, _json| None);
-        assert!(
-            matches!(
-                &refused,
-                Err(Error::AddJsError(js::Error::InvalidJsFunctionName(text))) if *text == reason
-            ),
-            "[{name}] must be refused with \"{reason}\", got {refused:?}",
-        );
-    }
-    assert_eq!(
-        calls(),
-        created,
-        "every refusal happens here, so X-Plane is never asked to install a name no page can \
-         call."
+        "the refused registration never reached X-Plane"
     );
 }
 

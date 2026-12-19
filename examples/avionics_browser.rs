@@ -11,9 +11,21 @@
 //! and `xplane.log(message)` below are ordinary Rust closures capturing ordinary Rust state. The
 //! page's side of that pairing is in the comment on the delegate: `xplane.log(JSON.stringify({
 //! message: "…" }))`, since the SDK does not unpack arguments for you.
+//!
+//! Two things keep the example end-to-end runnable. The page - `examples/assets/checklist.html`,
+//! copied into the plugin's folder when the plugin is deployed - is located at runtime from the
+//! plugin's own path instead of a hardcoded one, and a Plugins menu item shows the device as a
+//! floating window within the simulator, because a created device with no popup open is a device
+//! no one can see.
+//!
+//! The page never touches `xplane.*` on its own: X-Plane does not guarantee the namespace by the
+//! time the page's scripts run, so the delegate's `page_finished` returns a call to the page's
+//! own `start()` - navigation complete, all namespaces created is the only 100%-supported moment
+//! the namespace can be relied upon - and the crate injects it.
 extern crate xplm;
 
 use std::cell::Cell;
+use std::path::Path;
 use std::rc::Rc;
 
 use xplm::avionics::{
@@ -21,6 +33,8 @@ use xplm::avionics::{
 };
 use xplm::command::{CommandHandler, OwnedCommand};
 use xplm::geometry::{Point, Size};
+use xplm::menu::{ActionItem, Menu};
+use xplm::plugin::management::this_plugin;
 use xplm::plugin::{Plugin, PluginInfo};
 use xplm::{debugln, xplane_plugin};
 
@@ -30,21 +44,79 @@ use xplm::{debugln, xplane_plugin};
 const DEVICE_ID: &str = "org.samcrow.xplm.example.checklist";
 
 /// The command whose key binding reloads the page.
-const COMMAND: &str = "org.samcrow.xplm.example.checklist_reload";
+const COMMAND: &str = "rust-xplm/example/checklist_reload";
 
-/// The page to show. X-Plane gives this straight to its web view, and does not document how a
-/// relative `file://` path is resolved, so an absolute one is the only form this example can
-/// promise works. Ship the page inside the plugin folder and change this to point at it.
-const PAGE: &str = "file:///X-Plane/plugins/RustXPLM/avionics_browser/checklist.html";
+/// The page's URL, or `None` when the page cannot be found.
+///
+/// X-Plane gives the URL straight to its web view and does not document how a relative
+/// `file://` path is resolved, so the only form this example can promise works is an absolute
+/// one - and an absolute one has to be built at runtime, because where the plugin folder lives
+/// differs per machine. `Plugin::path()` reports the absolute path of this plugin's binary
+/// inside `Resources/plugins/<PLUGIN_NAME>/{win,lin,mac}_x64/`, so the page ships one level
+/// above that, in the `<PLUGIN_NAME>` folder: `examples/assets/checklist.html` in this repo,
+/// copied into place when the plugin is deployed.
+fn page_url() -> Option<String> {
+    let html = this_plugin()
+        .path()
+        .parent() // the {win,lin,mac}_x64 folder
+        .and_then(Path::parent) // the <PLUGIN_NAME> folder
+        .map(|folder| folder.join("checklist.html"))?;
+    if !html.is_file() {
+        debugln!(
+            "[avionics_browser] no checklist.html at {}; the device will come up with no page",
+            html.display()
+        );
+        return None;
+    }
+    let url = file_url(&html);
+    debugln!("[avionics_browser] will show {url}");
+    Some(url)
+}
+
+/// Builds a `file://` URL from a filesystem path.
+///
+/// Backslashes become forward slashes, and everything outside the URL's unreserved set is
+/// percent-encoded - spaces above all, since plenty of X-Plane installs live in a folder with
+/// one.
+fn file_url(path: &Path) -> String {
+    let mut url = String::from("file:///");
+    let path = path.to_string_lossy().replace('\\', "/");
+    // A Windows path starts at a drive letter, so it needs the slash that makes the URL
+    // `file:///C:/...`; a Unix path's own leading slash already fills that slot.
+    let path = path.strip_prefix('/').unwrap_or(&path);
+    for c in path.chars() {
+        match c {
+            '/' | '-' | '.' | '_' | '~' | 'a'..='z' | 'A'..='Z' | '0'..='9' => url.push(c),
+            c => {
+                let mut encoded = [0u8; 4];
+                for byte in c.encode_utf8(&mut encoded).as_bytes() {
+                    url.push_str(&format!("%{byte:02X}"));
+                }
+            }
+        }
+    }
+    url
+}
 
 /// What the page has done recently, shared with the command handler below.
 ///
 /// The delegate is the only thing that learns about a load, so a plugin that wants to act on one
 /// (retry it, show something else) has to share state out of the delegate the same way it would
 /// from a draw callback.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct LastLoad {
     succeeded: Rc<Cell<bool>>,
+}
+
+impl Default for LastLoad {
+    fn default() -> Self {
+        // Deliberately not derived: `false` would make the very first reload report a failure
+        // that never happened. "No failure known" is the honest starting state - a load that
+        // fails marks it through the delegate, and every reload attempt resets it.
+        Self {
+            succeeded: Rc::new(Cell::new(true)),
+        }
+    }
 }
 
 /// The page's lifecycle, which is the whole of what a delegate for a web view gets.
@@ -58,10 +130,18 @@ struct Checklist {
 }
 
 impl BrowserLoad for Checklist {
-    fn page_finished(&mut self, url: &str) {
+    fn page_finished(&mut self, url: &str) -> Option<String> {
         // Deliberately not treated as success: the SDK says a page that rendered an HTTP error -
         // a server's 404 page - finishes loading just the same.
         debugln!("[avionics_browser] {url} finished loading");
+
+        // Navigation is complete, and per X-Plane's developers this is the moment the page's
+        // `xplane` namespace is guaranteed to exist - all namespaces are created by now, and no
+        // page-side event, `load` included, can promise that. So the script the delegate
+        // returns drives the page's initialization: a call to the page's own `start()`, which
+        // the crate injects. The `typeof` guard keeps a finished navigation on a page without
+        // a `start` - a link clicked inside the web view, say - from throwing in the VM.
+        Some("if (typeof start === 'function') start();".to_string())
     }
 
     fn page_failed(&mut self, url: &str, error: Option<&str>) {
@@ -85,6 +165,9 @@ impl CommandHandler for Reload {
         if !self.last.succeeded.get() {
             debugln!("[avionics_browser] last load failed; retrying with the cache ignored");
         }
+        // The attempt starts over: if this load fails, the delegate marks it again, and a load
+        // that succeeds simply leaves the flag true.
+        self.last.succeeded.set(true);
         // `refresh` takes the shift-reload choice by name, because that is the one option the
         // SDK's call has.
         self.device.refresh(true);
@@ -96,6 +179,9 @@ struct BrowserPlugin {
     /// Releasing the last reference destroys it, as for any device this plugin created.
     _device: Rc<Avionics<Created, Browser>>,
     _command: Option<OwnedCommand>,
+    /// The menu, held so it is not dropped and uninstalled again. Its item's handler holds a
+    /// reference of its own to the device it shows.
+    _menu: Menu,
 }
 
 impl Plugin for BrowserPlugin {
@@ -107,8 +193,12 @@ impl Plugin for BrowserPlugin {
         // A web view is made, never customized: there is no `customize_browser`, because the SDK
         // allows browser content only for a device created here. The options ask for a screen and
         // a bezel like any other created device - X-Plane renders the page across the bezel and
-        // samples the screen rectangle out of it - plus a page to start on and whether the
-        // popup's buttons sit outside the bezel.
+        // samples the screen rectangle out of it - plus whether the popup's buttons sit outside
+        // the bezel.
+        //
+        // There is no page to give them: every web view is created pageless, and X-Plane rejects
+        // an `add_js_function` registration once the device has started navigating. The device is
+        // navigated below, once the names the page will call are all registered.
         let mut device = Avionics::create_browser(
             &BrowserCreateOptions {
                 geometry: DeviceGeometry {
@@ -116,7 +206,6 @@ impl Plugin for BrowserPlugin {
                     bezel: Size::from_wh(520, 360),
                     screen_offset: Point::from_xy(20, 20),
                 },
-                url: Some(PAGE.to_string()),
                 window_with_chrome: true,
                 device_id: DEVICE_ID.to_string(),
                 device_name: "Rust Example Checklist".to_string(),
@@ -124,25 +213,24 @@ impl Plugin for BrowserPlugin {
             Checklist { last: last.clone() },
         )?;
         debugln!(
-            "[avionics_browser] created {} showing {:?}",
+            "[avionics_browser] created {} named {:?}",
             device.device_id(),
             device.device_name()
         );
 
-        // The page's side of the pairing. In the shipped `checklist.html`:
+        // The page's side of the pairing. In `examples/assets/checklist.html`:
         //
-        // ```html
-        // <script>
-        //   xplane.altitude({}).then((json) => { /* {"alt":3600} */ });
-        //   xplane.log({"line": "flaps set"});  // answers null
-        // </script>
+        // ```js
+        // xplane.altitude({}).then((json) => { /* json IS {"alt":3600}, not a string */ });
+        // xplane.log(JSON.stringify({ line: "checklist: 2 of 4" }));  // answers null
         // ```
         //
         // Each name runs the closure registered for it, so nothing here has to work out which one
         // the page called; the answer has to be valid JSON, and `None` resolves the page's Promise
         // to `null`. Both are registered before the handle is shared, because registering is the
         // one page operation that needs the handle to itself.
-        device.add_js_function("altitude", |_avionics, _json| {
+        device.add_js_function("altitude", |_avionics, json| {
+            debugln!("[avionics_browser] altitude coming in: {json}");
             Some(r#"{"alt":3600}"#.to_string())
         })?;
         device.add_js_function("log", |_avionics, json| {
@@ -151,6 +239,16 @@ impl Plugin for BrowserPlugin {
         })?;
 
         let device = Rc::new(device);
+
+        // Every name the page will call now exists, so the page itself can be queued. `set_url`
+        // navigates exactly as the url option would have, and is safe this early: X-Plane queues
+        // the load and applies it once the web view is ready. When that load finishes, the
+        // delegate's `page_finished` returns a call to the page's `start()`, which the crate
+        // injects - the only moment the page's `xplane.*` calls are guaranteed to have a
+        // namespace to land in.
+        if let Some(url) = page_url() {
+            device.set_url(url)?;
+        }
 
         // A browser device has no `needs_drawing`, for the obvious reason: there is no frame of
         // ours to ask for. The command below is the plugin driving the page instead.
@@ -169,9 +267,24 @@ impl Plugin for BrowserPlugin {
             Ok(command) => Some(command),
         };
 
+        // A created device with no popup open is a device no one can see, so the Plugins menu
+        // gets an item that shows this one as a floating window within the simulator. `pop_out`
+        // would take it the other way - out of X-Plane entirely, as a top-level OS window -
+        // which is not what this example is after.
+        let menu = Menu::new("Avionics Browser Example").unwrap();
+        let device_for_menu = Rc::clone(&device);
+        menu.add_child(
+            ActionItem::new("Show Checklist", move |_item: &ActionItem| {
+                device_for_menu.set_popup_visible(true);
+            })
+            .unwrap(),
+        );
+        menu.add_to_plugins_menu();
+
         Ok(BrowserPlugin {
             _device: device,
             _command: command,
+            _menu: menu,
         })
     }
 
@@ -180,8 +293,8 @@ impl Plugin for BrowserPlugin {
             name: String::from("Rust XPLM Avionics Browser Example"),
             signature: String::from("org.samcrow.xplm.examples.avionics_browser"),
             description: String::from(
-                "Creates a web-view device, answers its page's xplane.* calls, and reloads it \
-                 from a command",
+                "Creates a web-view device, answers its page's xplane.* calls, shows it as a \
+                 floating window from a Plugins menu item, and reloads it from a command",
             ),
         }
     }

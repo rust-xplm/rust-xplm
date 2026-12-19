@@ -52,7 +52,7 @@
 // The two imports that were gated to `xplm440` in the parent for these items alone.
 
 use crate::{
-    js::{add_js_function_common, JsHandlerEnvironment},
+    js::{add_js_function_common, JsHandlerEnvironment, JsRegistrations},
     utils::{optional_text, text_or_empty},
 };
 
@@ -121,7 +121,16 @@ pub trait BrowserLoad: AvionicsDelegate {
     /// [`BrowserLoad::page_failed`] is the authoritative signal that a navigation failed. A
     /// page that needs its own HTTP status has to report it from JavaScript, through one of
     /// this device's `xplane.*` functions.
-    fn page_finished(&mut self, _url: &str) {}
+    ///
+    /// Returning `Some(script)` injects that JavaScript into the page once this callback
+    /// returns. A finished navigation is the only moment X-Plane guarantees the page's
+    /// `xplane.*` namespace, so the return value is how a plugin drives the page's
+    /// initialization: the page defines its own start-up function, and this callback returns
+    /// a call to it. A script containing a NUL byte cannot be injected, and the refusal is
+    /// reported to Log.txt.
+    fn page_finished(&mut self, _url: &str) -> Option<String> {
+        None
+    }
 
     /// A navigation failed at the network level: bad URL, host unreachable, TLS failure,
     /// missing file. `error` describes it and may be absent.
@@ -143,8 +152,9 @@ impl<T: BrowserLoad> BrowserDelegate for T {}
 /// Compared with [`ScreenCreateOptions`] there is no `draw_on_demand` and no
 /// [`BrightnessControl`]: a web page has no draw callback of ours to defer and no
 /// brightness hook of ours to answer, and [`Avionics::needs_drawing`] is not even a method
-/// on the handle this creates. There is a `url`, because a device whose screen is a page has
-/// to start somewhere - see [`Avionics::create_browser`] for exactly when it is applied.
+/// on the handle this creates. There is no url either: a new device is created with no page,
+/// and pointing it at one is the caller's explicit decision, made with [`Avionics::set_url`]
+/// - see [`Avionics::create_browser`] for what has to happen before that call.
 #[derive(Debug, Clone, Default)]
 pub struct BrowserCreateOptions {
     /// The device's screen and bezel sizes.
@@ -152,9 +162,6 @@ pub struct BrowserCreateOptions {
     /// The page covers the whole bezel and X-Plane samples the screen rectangle out of it,
     /// so all three of these still say something about where the device's pixels come from.
     pub geometry: DeviceGeometry,
-    /// The page to load straight after creation, or `None` for a device with no page until
-    /// a later [`Avionics::set_url`].
-    pub url: Option<String>,
     /// Draw the popup's chrome - its close and pop-out buttons - outside the bezel instead
     /// of letting them take pixels from it.
     pub window_with_chrome: bool,
@@ -177,10 +184,12 @@ impl Avionics<Created, Browser> {
     /// or input hook, and why the handle this returns has no
     /// [`Avionics::needs_drawing`]: the screen is not ours to repaint.
     ///
-    /// `options.url`, if given, is applied immediately after creation. There is no URL field
-    /// in the creation struct, and none is needed: X-Plane says `set_url` is safe to call
-    /// before the web view has initialised, because it queues the load. A device
-    /// created with no url shows nothing until a later [`Avionics::set_url`].
+    /// A new device is created with no page: nothing is navigated until the caller points the
+    /// device at one with [`Avionics::set_url`], and that call is the point of no return for
+    /// custom JavaScript. X-Plane builds the page's `xplane.*` namespace when the page loads
+    /// and refuses registrations after that, so a newly created web view must register all
+    /// custom functions with [`Avionics::add_js_function`] before calling `set_url` for the
+    /// first time.
     ///
     /// ```no_run
     /// use xplm::avionics::{
@@ -195,9 +204,13 @@ impl Avionics<Created, Browser> {
     /// }
     ///
     /// impl BrowserLoad for Checklist {
-    ///     fn page_finished(&mut self, url: &str) {
+    ///     fn page_finished(&mut self, url: &str) -> Option<String> {
     ///         // Not a success guarantee: an error page finishes too.
     ///         println!("{url} is up");
+    ///         // No script to inject. A device whose page needs the `xplane.*` namespace
+    ///         // would return a call to the page's own start-up function here - this is
+    ///         // the only moment that namespace is guaranteed.
+    ///         None
     ///     }
     ///
     ///     fn page_failed(&mut self, _url: &str, error: Option<&str>) {
@@ -217,13 +230,15 @@ impl Avionics<Created, Browser> {
     ///             bezel: Size::from_wh(520, 360),
     ///             screen_offset: Point::from_xy(20, 20),
     ///         },
-    ///         url: Some("https://example.invalid/checklist.html".to_string()),
     ///         device_id: "com.example.checklist".to_string(),
     ///         device_name: "Checklist".to_string(),
     ///         ..BrowserCreateOptions::default()
     ///     },
     ///     Checklist::default(),
     /// )?;
+    /// // The device has no page yet, and pointing it at one is a separate decision. A device
+    /// // that needs `xplane.*` functions registers them here, before this first navigation.
+    /// checklist.set_url("https://example.invalid/checklist.html")?;
     /// let _ = &checklist;
     /// # Ok(())
     /// # }
@@ -232,9 +247,9 @@ impl Avionics<Created, Browser> {
     /// # Errors
     ///
     /// [`Error::InvalidDeviceId`] for an id that breaks X-Plane's rules, [`Error::Nul`] for
-    /// a NUL byte in the id, the name or the url, and [`Error::CreateFailed`] if X-Plane
-    /// refused the device. The strings are all checked before the call, so a refusal here
-    /// never leaves a created device behind.
+    /// a NUL byte in the id or the name, and [`Error::CreateFailed`] if X-Plane refused the
+    /// device. The strings are all checked before the call, so a refusal here never leaves a
+    /// created device behind.
     pub fn create_browser<D: BrowserDelegate>(
         options: &BrowserCreateOptions,
         delegate: D,
@@ -242,9 +257,6 @@ impl Avionics<Created, Browser> {
         check_device_id(&options.device_id)?;
         let device_id = CString::new(options.device_id.as_str())?;
         let device_name = CString::new(options.device_name.as_str())?;
-        // The url is turned into a C string before the device exists, so a url this crate
-        // cannot hand over is refused without leaving a device to destroy behind it.
-        let url = options.url.as_deref().map(CString::new).transpose()?;
 
         let mut boxed = Box::new(delegate);
         // The lifecycle callbacks are installed here, where the delegate type is still
@@ -258,11 +270,6 @@ impl Avionics<Created, Browser> {
         if handle.is_null() {
             return Err(Error::CreateFailed);
         }
-        if let Some(url) = url.as_ref() {
-            // Queued by X-Plane if the web view is not ready yet, which is the documented
-            // reason there is no url in the creation struct.
-            unsafe { xplm_sys::XPLMAvionicsSetURL(handle, url.as_ptr()) };
-        }
 
         Ok(Avionics {
             handle,
@@ -272,7 +279,9 @@ impl Avionics<Created, Browser> {
                 device_name: options.device_name.clone(),
             },
             created_on: SameThread::capture(),
-            js_functions: Vec::new(),
+            // Created with no page and nothing navigated, so the registration list is open
+            // until the first `set_url` closes it.
+            js_functions: JsRegistrations::default(),
             touch: RefCell::new(None),
             _content: PhantomData,
         })
@@ -283,6 +292,10 @@ impl Avionics<Created, Browser> {
     /// Safe at any moment, including before the web view has finished initialising: X-Plane
     /// queues the load and applies it once the page is ready.
     ///
+    /// This is also the point of no return for JS function registrations: X-Plane accepts
+    /// [`Avionics::add_js_function`] only before the first URL is loaded, so a device that
+    /// needs custom JavaScript has every function added before this call.
+    ///
     /// # Errors
     ///
     /// [`Error::Nul`] if `url` contains a NUL byte.
@@ -291,6 +304,9 @@ impl Avionics<Created, Browser> {
             .assert_same("avionics::Avionics (XPLMAvionicsSetURL)");
         let url = CString::new(url.as_ref())?;
         unsafe { xplm_sys::XPLMAvionicsSetURL(self.handle, url.as_ptr()) };
+        // Marked only once the call is out the door: a url this crate cannot hand over was
+        // refused above and navigated to nothing.
+        self.js_functions.mark_navigated();
         Ok(())
     }
 
@@ -323,6 +339,12 @@ impl Avionics<Created, Browser> {
     /// Adds a custom function into the JavaScript engine inside the device under the
     /// `xplane.<name>(arg)` name, which invokes `handler` when the function is called.
     ///
+    /// One ordering rule: X-Plane accepts registrations only before the device's first URL
+    /// is loaded - the page's `xplane.*` namespace is built when the page loads, and a
+    /// registration after that is refused. Every device is created with no page, so the
+    /// window is open from creation until the first [`Avionics::set_url`]: add every
+    /// function before that call.
+    ///
     /// `handler` is passed the following arguments when invoked:
     /// - the avionics ID it is being called about (the same value as [`Avionics::handle()`])
     /// - the JSON the page passed in `arg`
@@ -330,6 +352,23 @@ impl Avionics<Created, Browser> {
     /// The handler should return the JSON the page's Promise resolves to, or `None` for `null`. If
     /// the returned string is not valid JSON, X-Plane reports it to the plugin's error callback and
     /// to Log.txt, and the Promise resolves to `null` anyway.
+    ///
+    /// One caveat about what "resolves to" means, because it is not what it looks like: X-Plane
+    /// does not hand the page the returned string as a JSON payload - it interprets the C string
+    /// as raw JavaScript inside the page's engine, and the Promise resolves to the *value* the
+    /// string denotes. Returning `{"alt":3600}` resolves the page's Promise to an object whose
+    /// `alt` is 3600; a page that calls `JSON.parse` on what it receives is parsing
+    /// `"[object Object]"` and throws a `SyntaxError` that surfaces only on X-Plane's stdout.
+    /// The value is JSON from the get-go: the page reads it directly.
+    ///
+    /// One more thing a page cannot do on its own: rely on the namespace existing when its
+    /// scripts run. X-Plane does not register `xplane.*` by the time the page's own scripts
+    /// execute - nor by the page's `load` event - and the only 100%-supported initialization
+    /// is a handshake: the page defines its own start-up function, and the delegate's
+    /// [`BrowserLoad::page_finished`] - which fires when navigation is complete and all
+    /// namespaces are created - returns a call to it for the crate to inject. Only inside
+    /// that call can the page rely on the namespace; `examples/avionics_browser.rs` and its
+    /// `checklist.html` are the pair.
     ///
     /// ```no_run
     /// use xplm::avionics::{Avionics, Browser, Created};
@@ -432,15 +471,15 @@ fn browser_params<D: BrowserLoad>(
 
 /// A browser device's main frame finished loading.
 ///
-/// The handle X-Plane names is this device's and the only handle we could have registered
-/// for, so it is not used: `refcon` already identifies the delegate, which is all a callback
-/// with no answer to give needs.
+/// The handle X-Plane names is this device's, and it is what the script the delegate returns
+/// is injected into: the hook has no other way back to the device, and driving the page's
+/// initialization is the one thing a finished load needs an answer for.
 ///
 /// # Safety
 ///
 /// Called only by X-Plane, on the main thread, with the `refcon` this module registered.
 unsafe extern "C" fn page_finished_hook<D: BrowserLoad>(
-    _avionics: xplm_sys::XPLMAvionicsID,
+    avionics: xplm_sys::XPLMAvionicsID,
     url: *const c_char,
     refcon: *mut c_void,
 ) {
@@ -454,7 +493,18 @@ unsafe extern "C" fn page_finished_hook<D: BrowserLoad>(
             url,
         )
     };
-    delegate.page_finished(&url);
+    if let Some(script) = delegate.page_finished(&url) {
+        // Injected with the delegate call already answered: the script belongs to the page
+        // X-Plane just named, and a script with a NUL byte cannot be handed over - the hook
+        // has no caller to return an error to, so the refusal is a line in Log.txt.
+        match CString::new(script) {
+            Ok(script) => unsafe { xplm_sys::XPLMAvionicsInjectScript(avionics, script.as_ptr()) },
+            Err(e) => crate::debugln!(
+                "[{}] page_finished script could not be injected: {e}",
+                <Avionics<Created, Browser> as JsHandlerEnvironment>::NAME
+            ),
+        }
+    }
 }
 
 /// A browser device's navigation failed at the network level.

@@ -6,11 +6,11 @@
 //! of the browser engine to call into your custom functions which you can register via
 //! [`xplm::window::Window::add_js_function()`].
 //!
-//! Everything else is one call each. `Window::new_browser` makes the window and starts the load,
-//! `set_visible` shows it, and dropping the `WindowRef` destroys it. The example keeps the window
-//! after the first click, so the page loads once and a second click on the menu item only raises
-//! the window that is already there; nothing here can close it before the plugin unloads, because
-//! a browser window has no close button of its own.
+//! Everything else is one call each. `Window::new_browser` makes the window, `set_url` starts
+//! the load, `set_visible` shows it, and dropping the `WindowRef` destroys it. The example keeps
+//! the window after the first click, so the page loads once and a second click on the menu item
+//! only raises the window that is already there; nothing here can close it before the plugin
+//! unloads, because a browser window has no close button of its own.
 extern crate xplm;
 
 use std::cell::RefCell;
@@ -55,9 +55,13 @@ fn open_page(window: &mut Option<WindowRef>) -> Result<(), xplm::window::Error> 
         geometry(),
         WindowLayer::FloatingWindows,
         WindowDecorations::RoundRectangle,
-        PAGE,
         Page,
     )?;
+    // Every window is created with no page, and pointing it at one is a separate decision.
+    // This example needs no `xplane.*` functions, so it navigates straight away; a window
+    // that does registers its functions first - X-Plane accepts them only before the first
+    // URL is loaded.
+    new_window.set_url(PAGE)?;
     // Calling these straight away is safe: X-Plane queues the load, so a browser window is usable
     // from the moment it is created rather than from the moment its page arrives.
     new_window.set_visible(true);

@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<!--
+  The page the avionics_browser example shows.
+
+  X-Plane's web view hands the plugin's registered JavaScript functions to the page as an
+  `xplane` object: one Promise-returning method per name, which takes its argument as a JSON
+  value and resolves with the plugin's answer as a JSON value - not as a string, because
+  X-Plane runs the plugin's returned text as raw JavaScript - or null, when the plugin
+  answered None. This example registers two:
+
+    xplane.altitude({})         resolves with {"alt":3600}
+    xplane.log({"line": "..."}) resolves with null
+
+  The page never calls those on its own: X-Plane does not guarantee the `xplane` namespace by
+  the time the page's scripts run, so the plugin injects a call to this page's `start()` from
+  its `page_finished` callback - navigation complete, all namespaces created - which is the
+  only 100%-supported moment the namespace can be relied upon.
+
+  The plugin finds this file as checklist.html inside its own plugin folder - the folder that
+  holds the {win,lin,mac}_x64 subfolder with the plugin binary in it. In this repo the source
+  is examples/assets/checklist.html; copy it into place when deploying the plugin.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Rust Example Checklist</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 20px 24px;
+      background: #10151a;
+      color: #cfe3f7;
+      font-family: system-ui, "Segoe UI", sans-serif;
+      font-size: 14px;
+      user-select: none;
+    }
+    h1 {
+      margin: 0 0 2px;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: 3px;
+      color: #ffb340;
+    }
+    #altitude {
+      margin-bottom: 14px;
+      font-family: ui-monospace, monospace;
+      color: #7fd08a;
+    }
+    ul {
+      list-style: none;
+      margin: 0 0 14px;
+      padding: 0;
+    }
+    li {
+      margin: 5px 0;
+    }
+    label {
+      display: flex;
+      gap: 9px;
+      align-items: baseline;
+      cursor: pointer;
+    }
+    input[type="checkbox"] {
+      accent-color: #ffb340;
+    }
+    li.done {
+      color: #66788a;
+    }
+    li.done span {
+      text-decoration: line-through;
+    }
+    footer {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      border-top: 1px solid #26313c;
+      padding-top: 12px;
+    }
+    #progress {
+      color: #8fa3b8;
+    }
+    button {
+      background: #22303c;
+      color: #cfe3f7;
+      border: 1px solid #3d4c5a;
+      border-radius: 4px;
+      padding: 4px 12px;
+      font: inherit;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #2c3d4c;
+    }
+    #answer {
+      color: #66788a;
+      font-style: italic;
+    }
+  </style>
+</head>
+<body>
+  <h1>BEFORE LANDING</h1>
+  <div id="altitude">ALTITUDE: &mdash;&mdash;&mdash;&mdash;</div>
+
+  <ul id="checklist">
+    <li><label><input type="checkbox"> <span>Fuel quantity &mdash; confirmed</span></label></li>
+    <li><label><input type="checkbox"> <span>Mixture &mdash; rich</span></label></li>
+    <li><label><input type="checkbox"> <span>Propeller &mdash; high RPM</span></label></li>
+    <li><label><input type="checkbox"> <span>Flaps &mdash; landing range</span></label></li>
+  </ul>
+
+  <footer>
+    <span id="progress">0 of 4 complete</span>
+    <button id="report" type="button">Report progress</button>
+    <span id="answer"></span>
+  </footer>
+
+  <script>
+    "use strict";
+
+    const boxes = document.querySelectorAll("#checklist input");
+    const progress = document.getElementById("progress");
+    const answer = document.getElementById("answer");
+
+    function done() {
+      return [...boxes].filter((box) => box.checked).length;
+    }
+
+    function update() {
+      progress.textContent = done() + " of " + boxes.length + " complete";
+    }
+
+    for (const box of boxes) {
+      box.addEventListener("change", () => {
+        box.closest("li").classList.toggle("done", box.checked);
+        update();
+      });
+    }
+
+    // The page's half of the initialization handshake, and the reason none of the code above
+    // touches `xplane` on its own: X-Plane does not register the namespace by the time this
+    // script runs, nor by the page's `load` event.
+    // The Laminar-recommended method is using the plugin's `page_finished` callback. This
+    // fires when navigation is complete and all namespaces have been created. At this point,
+    // the plugin injects a call to this function from there. Inside `start()`, `xplane` is
+    // guaranteed to be defined.
+    function start() {
+      // The example's altitude closure answers a fixed {"alt":3600}; it reads no dataref.
+      // X-Plane runs the closure's returned text as raw JavaScript inside the page's engine,
+      // so the Promise resolves to the value itself - an object here, not a string to parse.
+      xplane.altitude({}).then((json) => {
+        document.getElementById("altitude").textContent =
+          "ALTITUDE: " + json.alt + " ft";
+      });
+
+      // The plugin's log closure answers None, which resolves the Promise with null.
+      document.getElementById("report").addEventListener("click", () => {
+        xplane
+          .log(JSON.stringify({ line: "checklist: " + done() + " of " + boxes.length }))
+          .then((reply) => {
+            answer.textContent = "plugin answered " + JSON.stringify(reply);
+          });
+      });
+    }
+  </script>
+</body>
+</html>

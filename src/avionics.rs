@@ -1724,7 +1724,7 @@ impl Avionics<SimOwned, SimContent> {
             identity: device,
             created_on: SameThread::capture(),
             #[cfg(feature = "xplm440")]
-            js_functions: Vec::new(),
+            js_functions: JsRegistrations::default(),
             #[cfg(feature = "xplm440")]
             touch: RefCell::new(None),
             _content: PhantomData,
@@ -1845,7 +1845,7 @@ in every other respect.\n"
             identity: options.device,
             created_on: SameThread::capture(),
             #[cfg(feature = "xplm440")]
-            js_functions: Vec::new(),
+            js_functions: JsRegistrations::default(),
             #[cfg(feature = "xplm440")]
             touch: RefCell::new(None),
             _content: PhantomData,
@@ -1975,7 +1975,7 @@ and the callbacks are unchanged.\n"
             },
             created_on: SameThread::capture(),
             #[cfg(feature = "xplm440")]
-            js_functions: Vec::new(),
+            js_functions: JsRegistrations::default(),
             #[cfg(feature = "xplm440")]
             touch: RefCell::new(None),
             _content: PhantomData,

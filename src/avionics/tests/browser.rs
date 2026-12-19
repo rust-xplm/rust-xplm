@@ -171,8 +171,9 @@ pub(super) fn clear_recorded() {
 struct Page;
 
 impl BrowserLoad for Page {
-    fn page_finished(&mut self, url: &str) {
+    fn page_finished(&mut self, url: &str) -> Option<String> {
         record(&BROWSER_EVENTS).push(format!("finished:{url}"));
+        None
     }
 
     fn page_failed(&mut self, url: &str, error: Option<&str>) {
@@ -205,7 +206,8 @@ impl Drop for Dropped {
     }
 }
 
-/// Options for a 480x320 web view, with only the identity and the page interesting.
+/// Options for a 480x320 web view, with only the identity interesting: a new web view has no
+/// page, and pointing one at a page is a `set_url` decision no creation option can make.
 fn browser_options(device_id: &str) -> BrowserCreateOptions {
     BrowserCreateOptions {
         geometry: DeviceGeometry {
@@ -213,7 +215,6 @@ fn browser_options(device_id: &str) -> BrowserCreateOptions {
             bezel: Size::from_wh(520, 360),
             screen_offset: Point::from_xy(20, 20),
         },
-        url: None,
         window_with_chrome: false,
         device_id: device_id.to_string(),
         device_name: format!("{device_id} page"),
@@ -279,15 +280,20 @@ fn a_web_view_installs_the_page_callbacks_and_nothing_else() {
     let _guard = serialized();
     reset();
     let device = created_browser(BrowserCreateOptions {
-        url: Some("https://example.invalid/checklist.html".to_string()),
         window_with_chrome: true,
         ..browser_options("com.example.checklist")
     });
 
     assert_eq!(
         calls(),
-        vec!["XPLMCreateAvionicsEx", "XPLMAvionicsSetURL"],
-        "creating a web view is one creation, plus the url it was given"
+        vec!["XPLMCreateAvionicsEx"],
+        "creating a web view is exactly one call - a new device is created with no page, and \
+         navigation is a separate set_url decision"
+    );
+    assert_eq!(
+        *record(&LAST_URL),
+        None,
+        "creation navigates nothing, which is what keeps the registration list open"
     );
     let call = captured_create();
     assert_eq!(
@@ -310,11 +316,6 @@ fn a_web_view_installs_the_page_callbacks_and_nothing_else() {
     assert_eq!(call.window_with_chrome, 1);
     assert_eq!(call.device_id, "com.example.checklist");
     assert_eq!(call.device_name, "com.example.checklist page");
-    assert_eq!(
-        *record(&LAST_URL),
-        Some("https://example.invalid/checklist.html".to_string()),
-        "the url is applied straight after creation, which the SDK says is safe"
-    );
     assert_eq!(
         call.draw_on_demand, 0,
         "there is no repainting of ours to defer, so the flag stays at the SDK's default"
@@ -340,21 +341,6 @@ fn a_web_view_installs_the_page_callbacks_and_nothing_else() {
         call.refcon, 0,
         "a callback that cannot find its delegate is worse than no callback"
     );
-    drop(device);
-}
-
-#[test]
-fn a_web_view_created_without_a_url_loads_nothing() {
-    let _guard = serialized();
-    reset();
-    let device = created_browser(browser_options("com.example.empty"));
-
-    assert_eq!(
-        calls(),
-        vec!["XPLMCreateAvionicsEx"],
-        "no url in the options must mean no navigation at all"
-    );
-    assert_eq!(*record(&LAST_URL), None);
     drop(device);
 }
 
@@ -394,6 +380,49 @@ fn the_page_callbacks_reach_the_delegate() {
             // nothing to report, and a plugin has to be able to tell that apart.
             "failed:https://example.invalid/a.html:<none>".to_string(),
         ]
+    );
+    drop(device);
+}
+
+/// A delegate that answers every finished navigation with a script - the shape the checklist
+/// example uses to call the page's own start-up function.
+struct Inserter;
+
+impl BrowserLoad for Inserter {
+    fn page_finished(&mut self, _url: &str) -> Option<String> {
+        Some("window.injected = true;".to_string())
+    }
+}
+
+/// The script a finished navigation returns is injected into the device X-Plane named: this
+/// is how a plugin drives the page's initialization, the one moment the page's `xplane.*`
+/// namespace is guaranteed.
+#[test]
+fn a_page_finished_script_is_injected_into_the_device() {
+    let _guard = serialized();
+    reset();
+    *record(&SCRIPT_HANDLE) = Some(fake_handle() as usize);
+    let device = Avionics::create_browser(&browser_options("com.example.inject"), Inserter)
+        .expect("stubbed creation should be accepted");
+    let call = captured_create();
+    let refcon = call.refcon as *mut c_void;
+    let handle = unsafe { device.handle() };
+    let url = CString::new("https://example.invalid/a.html").expect("a test url");
+
+    let finished = call
+        .browser_finished
+        .expect("the load-finished slot is installed");
+    unsafe { finished(handle, url.as_ptr(), refcon) };
+
+    assert_eq!(
+        *record(&LAST_SCRIPT),
+        Some("window.injected = true;".to_string()),
+        "the script the delegate returned must arrive at the injection call"
+    );
+    assert_eq!(
+        last_handle(),
+        Some(handle as usize),
+        "and it must be injected into the device X-Plane named"
     );
     drop(device);
 }
@@ -618,6 +647,76 @@ fn a_name_registered_twice_is_refused_rather_than_dropped() {
     drop(device);
 }
 
+/// X-Plane builds the page's `xplane.*` namespace when the page starts loading, and the first
+/// `set_url` is the device's first navigation. A registration after that is what this crate
+/// refuses, where X-Plane's own answer would be a line in Log.txt and a function the plugin
+/// believes it added.
+///
+/// The order this pins is the one a device that needs custom JavaScript has to use: every
+/// registration is accepted while the device is pageless, and the list closes at the first
+/// navigation.
+#[test]
+fn a_device_that_has_navigated_refuses_js_functions() {
+    let _guard = serialized();
+    reset();
+    let mut device = created_browser(browser_options("com.example.navigated"));
+
+    device
+        .add_js_function("altitude", handler("altitude", None))
+        .expect("a pageless device accepts registrations");
+    device
+        .set_url("https://example.invalid/b.html")
+        .expect("a plain url should be accepted");
+
+    let refused = device.add_js_function("log", handler("log", None));
+
+    assert!(
+        matches!(
+            &refused,
+            Err(Error::AddJsError(js::Error::JsFunctionAfterNavigation(name))) if name == "log"
+        ),
+        "pointing the device at its page navigates for the first time and closes the list, \
+         got {refused:?}"
+    );
+    drop(device);
+}
+
+/// The hook's guard against a call that names no object: not a call to answer, but still a
+/// Promise that has to settle. The hook is shared with the window side, and this is where a
+/// registration can still be made to reach it.
+#[test]
+fn a_call_naming_no_object_never_reaches_the_closure() {
+    let _guard = serialized();
+    reset();
+    let mut device = created_browser(browser_options("com.example.no_object"));
+    device
+        .add_js_function("altitude", handler("altitude", Some("4200")))
+        .expect("a plain name should be accepted");
+    let registered = registrations().pop().expect("one registration");
+    record(&BROWSER_EVENTS).clear();
+
+    let answer = unsafe {
+        registered
+            .function
+            .expect("a registration always carries its callback")(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            registered.refcon as *mut c_void,
+        )
+    };
+
+    assert!(
+        !answer.is_null(),
+        "even with nothing to report, the page's Promise must be allowed to settle"
+    );
+    assert!(
+        events().is_empty(),
+        "a call naming no object is not a call to answer, got {:?}",
+        events()
+    );
+    drop(device);
+}
+
 /// These names cannot be written as `xplane.<name>(arg)`, so they are not functions, and
 /// each must be refused with the rule that caught it.
 #[test]
@@ -815,29 +914,6 @@ fn a_string_x_plane_cannot_take_is_refused_without_a_call() {
         "a string this crate cannot hand over must not be sent at all"
     );
     drop(device);
-}
-
-#[test]
-fn a_url_this_crate_cannot_hand_over_is_refused_before_the_device_exists() {
-    let _guard = serialized();
-    reset();
-
-    let refused = Avionics::create_browser(
-        &BrowserCreateOptions {
-            url: Some("bad\0url".to_string()),
-            ..browser_options("com.example.too_late")
-        },
-        Page,
-    );
-
-    assert!(
-        matches!(refused, Err(Error::Nul(_))),
-        "the url is checked alongside the id and the name, got {refused:?}"
-    );
-    assert!(
-        calls().is_empty(),
-        "creating the device first would leave something to destroy over a bad string"
-    );
 }
 
 #[test]

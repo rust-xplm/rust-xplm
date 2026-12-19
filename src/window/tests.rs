@@ -408,8 +408,9 @@ impl PanelGraphicsWindowDelegate for Silent {
 
 #[cfg(feature = "xplm440")]
 impl BrowserWindowDelegate for Silent {
-    fn page_finished(&mut self, _window: &Window, url: &str) {
+    fn page_finished(&mut self, _window: &Window, url: &str) -> Option<String> {
         event(format!("{}:page_finished:{url}", self.name));
+        None
     }
     fn page_failed(&mut self, _window: &Window, url: &str, error: Option<&str>) {
         event(format!(

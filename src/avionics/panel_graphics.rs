@@ -237,7 +237,7 @@ impl Avionics<SimCustomized, PanelGraphics> {
             _delegate: delegate,
             identity: options.device,
             created_on: SameThread::capture(),
-            js_functions: Vec::new(),
+            js_functions: JsRegistrations::default(),
             touch: RefCell::new(None),
             _content: PhantomData,
         })
@@ -327,7 +327,7 @@ impl Avionics<Created, PanelGraphics> {
                 device_name: options.device_name.clone(),
             },
             created_on: SameThread::capture(),
-            js_functions: Vec::new(),
+            js_functions: JsRegistrations::default(),
             touch: RefCell::new(None),
             _content: PhantomData,
         })

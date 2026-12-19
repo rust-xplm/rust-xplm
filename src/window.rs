@@ -117,7 +117,9 @@ pub trait PanelGraphicsWindowDelegate: WindowEvents {
 /// the CEF web view takes over all input handling, including mouse, cursor and keyboard
 /// events. If you want to intercept user input, you will need to write your own input hooks
 /// using JavaScript to run inside of the browser engine, which then call into custom JS
-/// functions which you register via [`Window::add_js_function()`].
+/// functions which you register via [`Window::add_js_function()`] - and X-Plane accepts those
+/// only before the first URL is loaded, so create the window, register the functions, and only
+/// then point it at its page with [`Window::set_url()`].
 ///
 /// </div>
 #[cfg(feature = "xplm440")]
@@ -129,7 +131,16 @@ pub trait BrowserWindowDelegate: 'static {
     /// [`BrowserWindowDelegate::page_failed`] is the authoritative signal that a navigation
     /// failed. A page that needs its own HTTP status has to report it from JavaScript, through
     /// one of this window's `xplane.*` functions.
-    fn page_finished(&mut self, _window: &Window, _url: &str) {}
+    ///
+    /// Returning `Some(script)` injects that JavaScript into the page once this callback
+    /// returns. A finished navigation is the only moment X-Plane guarantees the page's
+    /// `xplane.*` namespace, so the return value is how a plugin drives the page's
+    /// initialization: the page defines its own start-up function, and this callback returns
+    /// a call to it. A script containing a NUL byte cannot be injected, and the refusal is
+    /// reported to Log.txt.
+    fn page_finished(&mut self, _window: &Window, _url: &str) -> Option<String> {
+        None
+    }
 
     /// A navigation failed at the network level: bad URL, host unreachable, TLS failure,
     /// missing file. `error` describes it and may be absent.
@@ -421,7 +432,7 @@ impl Window {
             #[cfg(feature = "xplm440")]
             browser: false,
             #[cfg(feature = "xplm440")]
-            js_functions: RefCell::new(Vec::new()),
+            js_functions: RefCell::new(JsRegistrations::default()),
             created_on: SameThread::capture(),
         });
         Self::new_for_content_type(geometry.into(), layer, decorations, &mut window_box)?;
@@ -540,16 +551,21 @@ impl Window {
             id: ptr::null_mut(),
             content_type: RefCell::new(WindowContentType::PanelGraphics(Box::new(delegate))),
             browser: false,
-            js_functions: RefCell::new(Vec::new()),
+            js_functions: RefCell::new(JsRegistrations::default()),
             created_on: SameThread::capture(),
         });
         Self::new_for_content_type(geometry.into(), layer, decorations, &mut window_box)?;
         Ok(WindowRef { window: window_box })
     }
 
-    /// Creates a window whose contents are a CEF web view and points it at `url`. The arguments
-    /// specify the window's initial `geometry`, `layer` and `decorations`. The window is initially
-    /// not visible.
+    /// Creates a window whose contents are a CEF web view. The arguments specify the window's
+    /// initial `geometry`, `layer` and `decorations`. The window is initially not visible, and
+    /// has no page: nothing is navigated until the caller points it at one with
+    /// [`Window::set_url`], so the first-navigation decision is explicitly the caller's.
+    ///
+    /// X-Plane builds a page's `xplane.*` namespace when the page loads and refuses JS function
+    /// registrations after that, so a newly created web view must register all custom functions
+    /// with [`Window::add_js_function`] before calling `set_url` for the first time.
     ///
     /// <div class="warning">Requires the <tt>xplm440</tt> feature.</div>
     ///
@@ -557,24 +573,22 @@ impl Window {
     ///
     /// - [`Error::CreateWindowFailed`] if [`xplm_sys::XPLMCreateWindowEx()`] returned
     ///   a NULL window handle.
-    /// - [`Error::Nul`] if `url` contains a NUL byte.
-    pub fn new_browser<R: Into<Rect<i32>>, U: AsRef<str>, D: BrowserWindowDelegate>(
+    pub fn new_browser<R: Into<Rect<i32>>, D: BrowserWindowDelegate>(
         geometry: R,
         layer: WindowLayer,
         decorations: WindowDecorations,
-        url: U,
         delegate: D,
     ) -> Result<WindowRef, Error> {
         let mut window_box = Box::new(Window {
             id: ptr::null_mut(),
             content_type: RefCell::new(WindowContentType::Browser(Box::new(delegate))),
             browser: true,
-            js_functions: RefCell::new(Vec::new()),
+            // Created with no page and nothing navigated, so the registration list is open
+            // until the first `set_url` closes it.
+            js_functions: RefCell::new(JsRegistrations::default()),
             created_on: SameThread::capture(),
         });
-        let url = CString::new(url.as_ref())?;
         Self::new_for_content_type(geometry.into(), layer, decorations, &mut window_box)?;
-        unsafe { xplm_sys::XPLMWindowSetURL(window_box.id, url.as_ptr()) };
         Ok(WindowRef { window: window_box })
     }
 
@@ -583,6 +597,10 @@ impl Window {
     ///
     /// Safe at any moment, including before the web view has finished initialising: X-Plane
     /// queues the load and applies it once the page is ready.
+    ///
+    /// This is also the point of no return for JS function registrations: X-Plane accepts
+    /// [`Window::add_js_function`] only before the first URL is loaded, so a window that
+    /// needs custom JavaScript is pointed at its page only once every function is added.
     ///
     /// <div class="warning">Requires the <tt>xplm440</tt> feature.</div>
     ///
@@ -598,6 +616,9 @@ impl Window {
         }
         let url = CString::new(url.as_ref())?;
         unsafe { xplm_sys::XPLMWindowSetURL(self.id, url.as_ptr()) };
+        // Marked only once the call is out the door: a url this crate cannot hand over was
+        // refused above and navigated to nothing.
+        self.js_functions.borrow().mark_navigated();
         Ok(())
     }
 
@@ -648,6 +669,11 @@ impl Window {
     /// as `xplane.<name>(arg)`. `handler` runs when the page calls that name. The window must have
     /// been created using [`Window::new_browser()`].
     ///
+    /// One ordering rule: X-Plane accepts registrations only before the window's first URL is
+    /// loaded - the page's `xplane.*` namespace is built when the page loads, and a registration
+    /// after that is refused. Every window is created with no page, so the window is open from
+    /// creation until the first [`Window::set_url`]: add every function before that call.
+    ///
     /// <div class="warning">Requires the <tt>xplm440</tt> feature.</div>
     ///
     /// `handler` is passed the following arguments when invoked:
@@ -657,6 +683,22 @@ impl Window {
     /// The handler should return the JSON the page's Promise resolves to, or `None` for `null`. If
     /// the returned string is not valid JSON, X-Plane reports it to the plugin's error callback and
     /// to Log.txt, and the Promise resolves to `null` anyway.
+    ///
+    /// One caveat about what "resolves to" means, because it is not what it looks like: X-Plane
+    /// does not hand the page the returned string as a JSON payload - it interprets the C string
+    /// as raw JavaScript inside the page's engine, and the Promise resolves to the *value* the
+    /// string denotes. Returning `{"alt":3600}` resolves the page's Promise to an object whose
+    /// `alt` is 3600; a page that calls `JSON.parse` on what it receives is parsing
+    /// `"[object Object]"` and throws a `SyntaxError` that surfaces only on X-Plane's stdout.
+    /// The value is JSON from the get-go: the page reads it directly.
+    ///
+    /// One more thing a page cannot do on its own: rely on the namespace existing when its
+    /// scripts run. X-Plane does not register `xplane.*` by the time the page's own scripts
+    /// execute - nor by the page's `load` event - and the only 100%-supported initialization
+    /// is a handshake: the page defines its own start-up function, and the delegate's
+    /// [`BrowserWindowDelegate::page_finished`] - which fires when navigation is complete and
+    /// all namespaces are created - returns a call to it for the crate to inject. Only inside
+    /// that call can the page rely on the namespace.
     ///
     /// ```no_run
     /// use xplm::window::Window;
@@ -953,12 +995,16 @@ unsafe extern "C" fn window_scroll(
 
 /// A browser window's main frame finished loading.
 ///
+/// The window handle X-Plane names is this window's, and it is what the script the delegate
+/// returns is injected into: the hook has no other way back to the window, and driving the
+/// page's initialization is the one thing a finished load needs an answer for.
+///
 /// # Safety
 ///
 /// Called only by X-Plane, on the main thread, with the `refcon` this module registered.
 #[cfg(feature = "xplm440")]
 unsafe extern "C" fn page_finished_hook(
-    _window: XPLMWindowID,
+    window_id: XPLMWindowID,
     url: *const c_char,
     refcon: *mut c_void,
 ) {
@@ -969,10 +1015,21 @@ unsafe extern "C" fn page_finished_hook(
     };
     let url =
         unsafe { text_or_empty(<Window as JsHandlerEnvironment>::NAME, "page_finished", url) };
-    if let WindowContentType::Browser(delegate) = &mut *window.content_type.borrow_mut() {
-        delegate.page_finished(window, &url);
-    } else {
-        debugln!("Reached page_finished_hook() through non-browser window");
+    let script =
+        if let WindowContentType::Browser(delegate) = &mut *window.content_type.borrow_mut() {
+            delegate.page_finished(window, &url)
+        } else {
+            debugln!("Reached page_finished_hook() through non-browser window");
+            None
+        };
+    // Injected with the delegate's borrow already released: the script belongs to the page
+    // X-Plane just named, and one with a NUL byte cannot be handed over - the hook has no
+    // caller to return an error to, so the refusal is a line in Log.txt.
+    if let Some(script) = script {
+        match CString::new(script) {
+            Ok(script) => unsafe { xplm_sys::XPLMWindowInjectScript(window_id, script.as_ptr()) },
+            Err(e) => debugln!("page_finished script could not be injected: {e}"),
+        }
     }
 }
 
